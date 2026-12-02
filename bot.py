@@ -1211,11 +1211,42 @@ async def _finalize_account_and_extract_auth(
         marketing_id=marketing_id,
     )
 
-    sess["saved_name"] = {"first_name": first_name.strip(), "last_name": last_name.strip()}
+    name_ok = int(name_res.get("status_code") or 0) in range(200, 300) and not name_res.get("error")
+    legal_ok = int(legal_res.get("status_code") or 0) in range(200, 300) and not legal_res.get("error")
+    web_ok = int(web_sess_res.get("status_code") or 0) in range(200, 300) and not web_sess_res.get("error")
     final_web_token = _extract_web_session_token(web_sess_res.get("body")) or real_web_token
-    cookie_str = str(pending.get("cookie_header") or "")
+    cookie_str = str(pending.get("cookie_header") or "").strip()
+
     wallet_info = get_wallet_home(cookie_header=cookie_str) if cookie_str else {}
     wallet_bal = wallet_info.get("balance")
+    wallet_ok = bool(
+        cookie_str
+        and int(wallet_info.get("status_code") or 0) in range(200, 300)
+        and not wallet_info.get("error")
+        and (wallet_bal is not None or wallet_info.get("account_id"))
+    )
+
+    sess["saved_name"] = {"first_name": first_name.strip(), "last_name": last_name.strip()}
+
+    if not (name_ok and legal_ok and web_ok and final_web_token and cookie_str and wallet_ok):
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        await reply_target.reply_text(
+            text=(
+                "❌ <b>Account Not Activated</b>\n\n"
+                "Account creation or wallet balance verification did not complete successfully, "
+                "so no active account or auth session was saved.\n\n"
+                f"• Name Step: <code>{name_res.get('status_code')}</code>\n"
+                f"• Legal Step: <code>{legal_res.get('status_code')}</code>\n"
+                f"• Web Session: <code>{web_sess_res.get('status_code')}</code>\n"
+                f"• Session Cookie: <code>{'Present' if cookie_str else 'Missing'}</code>\n"
+                f"• Wallet Check: <code>{'Verified' if wallet_ok else 'Failed'}</code>"
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
 
     acc_id = f"acc_{uuid.uuid4().hex[:10]}"
     base_email_val = str(pending.get("base_email") or sess.get("saved_email") or "")
@@ -1252,21 +1283,16 @@ async def _finalize_account_and_extract_auth(
     auth_json_str = json.dumps(extracted_auth, indent=2)
     await reply_target.reply_text(
         text=(
-            "🔐 <b>Session Saved &amp; Auth Extracted</b>\n\n"
+            "🔐 <b>Account Verified &amp; Auth Session Saved</b>\n\n"
             f"🆔 Account / Session ID: <code>{acc_id}</code>\n"
-            f"👤 Name: <b>{first_name.strip()} {last_name.strip()}</b>\n\n"
+            f"👤 Name: <b>{first_name.strip()} {last_name.strip()}</b>\n"
+            f"💳 Wallet Balance: <b>{wallet_bal}</b>\n\n"
             f"<pre>{auth_json_str}</pre>\n\n"
-            "⏸️ Flow paused here as requested. Complete Passkey below or manage sessions under <b>👤 My Account</b>."
+            "⏸️ Flow paused here as requested. Manage sessions under <b>👤 My Account</b>."
         ),
         parse_mode="HTML",
         reply_markup=build_post_verification_reply_keyboard(),
     )
-    if update is not None:
-        await send_passkey_step(
-            update=update,
-            email=base_email_val or f"user_{user_id}@telegram.local",
-            name=f"{first_name.strip()} {last_name.strip()}".strip() or "Telegram User",
-        )
 
 
 async def handle_passkey_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4261,7 +4287,7 @@ PASSKEY_WEB_HTML = """<!DOCTYPE html>
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px 16px;
+      padding: 20px 14px;
       font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
       background: #070b17;
       color: #f5f8ff;
@@ -4272,13 +4298,13 @@ PASSKEY_WEB_HTML = """<!DOCTYPE html>
       background: #101830;
       border: 1px solid rgba(148, 163, 184, 0.2);
       border-radius: 16px;
-      padding: 20px;
+      padding: 18px;
     }
-    h2 { margin: 0 0 8px 0; font-size: 20px; font-weight: 800; }
-    p { margin: 0 0 14px 0; color: #98a8cc; font-size: 13.5px; line-height: 1.5; }
+    h2 { margin: 0 0 8px 0; font-size: 19px; font-weight: 800; }
+    p { margin: 0 0 14px 0; color: #98a8cc; font-size: 13px; line-height: 1.5; }
     .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
     button {
-      padding: 10px 16px;
+      padding: 10px 15px;
       border-radius: 10px;
       border: none;
       font-family: inherit;
@@ -4469,7 +4495,7 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>🚖 GBX Uber Pro</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -4481,81 +4507,84 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
   <style>
     :root[data-theme="dark"] {
       --bg: #070b17;
-      --bg-grad: radial-gradient(circle at 12% 0%, rgba(59, 130, 246, 0.18), transparent 45%),
-                 radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.12), transparent 40%),
-                 #070b17;
-      --card: rgba(16, 24, 48, 0.90);
-      --card-2: rgba(24, 35, 68, 0.94);
+      --card: #101830;
+      --card-2: #182344;
       --text: #f5f8ff;
       --muted: #98a8cc;
       --border: rgba(148, 163, 184, 0.18);
       --accent: #3b82f6;
-      --accent-glow: rgba(59, 130, 246, 0.28);
       --success: #10b981;
       --danger: #ef4444;
     }
     :root[data-theme="light"] {
       --bg: #eef3fb;
-      --bg-grad: radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.12), transparent 45%),
-                 radial-gradient(circle at 88% 8%, rgba(21, 128, 61, 0.10), transparent 40%),
-                 #eef3fb;
-      --card: rgba(255, 255, 255, 0.94);
-      --card-2: rgba(241, 245, 252, 0.98);
+      --card: #ffffff;
+      --card-2: #f1f5fc;
       --text: #0b1324;
       --muted: #4b5d7a;
       --border: rgba(15, 23, 42, 0.12);
       --accent: #2563eb;
-      --accent-glow: rgba(37, 99, 235, 0.18);
       --success: #15803d;
       --danger: #dc2626;
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      padding: 0 0 90px 0;
+      padding: 0;
+      width: 100%;
+      max-width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
       font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      background: var(--bg-grad);
-      background-color: var(--bg);
+      background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
+    }
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
     }
     .mono { font-family: 'JetBrains Mono', monospace; }
     .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 12px 14px;
+      gap: 6px;
+      padding: 10px 12px;
       background: var(--card);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
     }
     .brand {
       font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
       font-weight: 800;
-      font-size: 15.5px;
-      letter-spacing: 0.3px;
-      background: linear-gradient(90deg, var(--accent), var(--success));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
+      font-size: 14.5px;
+      letter-spacing: 0.2px;
+      color: var(--text);
       white-space: nowrap;
       line-height: 1.2;
     }
-    .top-controls { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; justify-content: flex-end; }
+    .top-controls {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+      min-width: 0;
+    }
     .pill {
-      padding: 6px 10px;
+      padding: 5px 8px;
       border-radius: 999px;
       font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       background: var(--card-2);
       border: 1px solid var(--border);
       color: var(--text);
-      max-width: 120px;
+      max-width: 95px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -4565,12 +4594,12 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 5px;
+      gap: 4px;
       border: none;
-      border-radius: 10px;
-      padding: 8px 11px;
+      border-radius: 9px;
+      padding: 7px 9px;
       font-family: 'Plus Jakarta Sans', sans-serif;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
       color: #fff;
       cursor: pointer;
@@ -4578,73 +4607,88 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       line-height: 1.2;
     }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-blue { background: linear-gradient(135deg, #3b82f6, #2563eb); }
-    .btn-green { background: linear-gradient(135deg, #10b981, #059669); }
-    .btn-red { background: linear-gradient(135deg, #ef4444, #dc2626); }
-    .btn-ghost { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
-    .container { padding: 14px; }
+    .btn-blue { background: var(--accent); }
+    .btn-green { background: var(--success); }
+    .btn-red { background: var(--danger); }
+    .btn-ghost {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .container {
+      flex: 1;
+      padding: 10px 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 16px;
-      margin-bottom: 12px;
+      border-radius: 14px;
+      padding: 12px;
+      width: 100%;
     }
     .title {
       font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-size: 15px;
+      font-size: 14px;
       font-weight: 800;
-      line-height: 1.3;
-      margin: 0 0 12px 0;
+      line-height: 1.25;
+      margin: 0 0 8px 0;
     }
-    .muted { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .muted {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
     .kv-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 8px 0;
+      gap: 8px;
+      padding: 5px 0;
       border-bottom: 1px dashed var(--border);
-      font-size: 13px;
-      line-height: 1.35;
+      font-size: 12px;
+      line-height: 1.3;
     }
     .kv-row:last-child { border-bottom: none; }
     .kv-label { color: var(--muted); font-weight: 600; flex-shrink: 0; }
-    .kv-val { color: var(--text); font-weight: 700; text-align: right; word-break: break-word; }
+    .kv-val { color: var(--text); font-weight: 700; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .acc-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 12px;
-      border-radius: 12px;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
       background: var(--card-2);
       border: 1px solid var(--border);
-      margin-top: 10px;
+      margin-top: 6px;
     }
     .acc-meta { min-width: 0; flex: 1; }
-    .acc-name { font-weight: 700; font-size: 13.5px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .acc-sub { color: var(--muted); font-size: 12px; line-height: 1.35; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .acc-name { font-weight: 700; font-size: 12.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .acc-sub { color: var(--muted); font-size: 11px; line-height: 1.25; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .subtabs {
       display: flex;
-      gap: 8px;
-      margin-bottom: 12px;
-      padding: 4px;
-      border-radius: 14px;
+      gap: 6px;
+      padding: 3px;
+      border-radius: 12px;
       background: var(--card);
       border: 1px solid var(--border);
     }
     .subtab-btn {
       flex: 1;
-      padding: 9px 10px;
-      border-radius: 10px;
+      padding: 7px 8px;
+      border-radius: 9px;
       border: none;
       background: transparent;
       color: var(--muted);
       font-weight: 700;
-      font-size: 13px;
-      line-height: 1.25;
+      font-size: 12px;
+      line-height: 1.2;
       cursor: pointer;
+      white-space: nowrap;
     }
     .subtab-btn.active { background: var(--accent); color: #fff; }
     .modal-backdrop {
@@ -4655,103 +4699,107 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       z-index: 40;
       align-items: center;
       justify-content: center;
-      padding: 16px;
+      padding: 14px;
     }
     .modal-backdrop.open { display: flex; }
     .bottom-nav {
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      z-index: 30;
+      flex-shrink: 0;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      padding: 10px 12px;
+      gap: 6px;
+      padding: 8px 10px;
       background: var(--card);
       border-top: 1px solid var(--border);
     }
     .nav-btn {
-      padding: 11px 8px;
-      border-radius: 12px;
+      padding: 9px 6px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--card-2);
       color: var(--muted);
       font-weight: 800;
-      font-size: 13px;
-      line-height: 1.25;
+      font-size: 12px;
+      line-height: 1.2;
       cursor: pointer;
       white-space: nowrap;
     }
-    .nav-btn.active { background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; }
+    .nav-btn.active { background: var(--accent); color: #fff; }
     .hidden { display: none; }
     input {
       width: 100%;
-      padding: 11px 12px;
-      border-radius: 10px;
+      padding: 9px 10px;
+      border-radius: 9px;
       border: 1px solid var(--border);
       background: var(--card-2);
       color: var(--text);
-      font-size: 13.5px;
-      line-height: 1.35;
-      margin-top: 6px;
-      margin-bottom: 10px;
+      font-size: 12.5px;
+      line-height: 1.3;
+      margin-top: 4px;
+      margin-bottom: 8px;
     }
     .wallet-box {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 12px;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
       background: var(--card-2);
       border: 1px solid var(--border);
     }
   </style>
 </head>
 <body>
-  <div class="topbar">
-    <div class="brand">🚖 GBX Uber Pro</div>
-    <div class="top-controls">
-      <span id="topAccountBadge" class="pill">No Account</span>
-      <button id="themeToggleBtn" class="btn btn-ghost" onclick="toggleTheme()">🌗 Theme</button>
-      <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>👤 Profile</button>
+  <div class="app-shell">
+    <div class="topbar">
+      <div class="brand">🚖 GBX Uber Pro</div>
+      <div class="top-controls">
+        <span id="topAccountBadge" class="pill">No Account</span>
+        <button id="themeToggleBtn" class="btn btn-ghost" onclick="toggleTheme()">🌗</button>
+        <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>👤 Profile</button>
+      </div>
     </div>
-  </div>
-  <div class="container">
-    <section id="tab-uber">
-      <div class="card">
-        <div class="title">🚗 Uber Ride Workspace</div>
-        <div class="kv-row"><span class="kv-label">Active Account</span><span id="uberActiveAccountText" class="kv-val mono">No Account</span></div>
-        <input id="pickupInput" type="text" placeholder="📍 Pickup location" />
-        <input id="dropInput" type="text" placeholder="🏁 Drop location" />
-        <button class="btn btn-green" onclick="saveRideDraft()">🔄 Sync Ride State with Bot</button>
-        <div id="rideActionResult" class="muted" style="margin-top: 10px;"></div>
-      </div>
-    </section>
-    <section id="tab-ride" class="hidden">
-      <div class="subtabs">
-        <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">🎯 This Account</button>
-        <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">📚 All Account</button>
-      </div>
-      <div id="rideListBox" class="card"><div class="title">🛣️ Ride Status</div><div class="muted">Loading ride records...</div></div>
-    </section>
-    <section id="tab-account" class="hidden">
-      <div class="card"><div class="title">✈️ Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
-      <div class="card"><div class="title">🗂️ Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
-    </section>
-  </div>
-  <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
-    <div class="card" style="width: 100%; max-width: 420px;" onclick="event.stopPropagation()">
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-        <div class="title" style="margin: 0;">👤 Uber Account Profile</div>
-        <button class="btn btn-red" onclick="closeUberProfile()">✖️ Close</button>
-      </div>
-      <div id="uberProfileBody" class="muted" style="margin-top: 12px;"></div>
+
+    <div class="container">
+      <section id="tab-uber">
+        <div class="card">
+          <div class="title">🚗 Uber Ride Workspace</div>
+          <div class="kv-row"><span class="kv-label">Active Account</span><span id="uberActiveAccountText" class="kv-val mono">No Account</span></div>
+          <input id="pickupInput" type="text" placeholder="📍 Pickup location" />
+          <input id="dropInput" type="text" placeholder="🏁 Drop location" />
+          <button class="btn btn-green" onclick="saveRideDraft()">🔄 Sync Ride State</button>
+          <div id="rideActionResult" class="muted" style="margin-top: 6px;"></div>
+        </div>
+      </section>
+
+      <section id="tab-ride" class="hidden">
+        <div class="subtabs">
+          <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">🎯 This Account</button>
+          <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">📚 All Account</button>
+        </div>
+        <div id="rideListBox" class="card"><div class="title">🛣️ Ride Status</div><div class="muted">Loading ride records...</div></div>
+      </section>
+
+      <section id="tab-account" class="hidden">
+        <div class="card"><div class="title">✈️ Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
+        <div class="card"><div class="title">🗂️ Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
+      </section>
     </div>
+
+    <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
+      <div class="card" style="width: 100%; max-width: 400px;" onclick="event.stopPropagation()">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <div class="title" style="margin: 0;">👤 Uber Account Profile</div>
+          <button class="btn btn-red" onclick="closeUberProfile()">✖️ Close</button>
+        </div>
+        <div id="uberProfileBody" class="muted" style="margin-top: 8px;"></div>
+      </div>
+    </div>
+
+    <nav class="bottom-nav">
+      <button id="nav-uber" class="nav-btn active" onclick="switchTab('uber')">🚗 Uber</button>
+      <button id="nav-ride" class="nav-btn" onclick="switchTab('ride')">🛣️ My Ride</button>
+      <button id="nav-account" class="nav-btn" onclick="switchTab('account')">👤 Account</button>
+    </nav>
   </div>
-  <nav class="bottom-nav">
-    <button id="nav-uber" class="nav-btn active" onclick="switchTab('uber')">🚗 Uber</button>
-    <button id="nav-ride" class="nav-btn" onclick="switchTab('ride')">🛣️ My Ride</button>
-    <button id="nav-account" class="nav-btn" onclick="switchTab('account')">👤 Account</button>
-  </nav>
+
   <script>
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) { tg.ready(); tg.expand(); }
@@ -4825,7 +4873,7 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       const box = document.getElementById("yourAccountsBox");
       if (!list.length) { box.innerHTML = "<div class='muted'>No Account</div>"; return; }
       const selId = APP_STATE.selected_account ? APP_STATE.selected_account.account_id : null;
-      box.innerHTML = list.map((acc) => {
+      box.innerHTML = list.slice(0, 2).map((acc) => {
         const isCurrent = acc.account_id === selId;
         const name = acc.account_name || acc.email || acc.account_id;
         return `<div class="acc-item"><div class="acc-meta"><div class="acc-name">${name}</div><div class="acc-sub">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "✅ Active" : "🔁 Switch"}</button></div>`;
@@ -4837,10 +4885,11 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       const selAcc = APP_STATE.selected_account;
       if (currentRideSubtab === "this") {
         if (!selAcc) { box.innerHTML = "<div class='title'>🎯 This Account</div><div class='muted'>No Account connected.</div>"; return; }
-        const filtered = allRides.filter((r) => r.account_id === selAcc.account_id);
+        const filtered = allRides.filter((r) => r.account_id === selAcc.account_id).slice(0, 3);
         box.innerHTML = `<div class="title">🎯 This Account (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No ride activity for this connected account yet.</div>");
       } else {
-        box.innerHTML = `<div class="title">📚 All Account Rides</div>` + (allRides.length ? allRides.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">👤 ${r.account_id || "-"} | ✉️ ${r.email || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
+        const items = allRides.slice(0, 3);
+        box.innerHTML = `<div class="title">📚 All Account Rides</div>` + (items.length ? items.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">👤 ${r.account_id || "-"} | ✉️ ${r.email || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
       }
     }
     function renderAll() { applyTheme(APP_STATE.mini_web_theme); renderHeader(); renderAccountTab(); renderRides(); }
