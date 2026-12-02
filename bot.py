@@ -431,7 +431,7 @@ def generate_unique_dot_email(base_email: str, used_variants: list[str] | None =
 
     positions = list(range(1, len(raw_letters)))
     for _ in range(120):
-        k = random.randint(1, min(len(positions), max(1, len(positions))))
+        k = random.randint(1, len(positions))
         chosen_pos = sorted(random.sample(positions, k))
         chars = list(raw_letters)
         for offset, pos in enumerate(chosen_pos):
@@ -446,6 +446,54 @@ def generate_unique_dot_email(base_email: str, used_variants: list[str] | None =
             return candidate
 
     return f"{raw_letters}@{domain_part}"
+
+
+def _is_api_success(res: dict) -> bool:
+    if not isinstance(res, dict) or res.get("error"):
+        return False
+    code = int(res.get("status_code") or 0)
+    if code < 200 or code >= 300:
+        return False
+    body = res.get("body")
+    if isinstance(body, dict):
+        if body.get("error") or body.get("code") in {"UNAUTHORIZED", "FORBIDDEN", "BAD_REQUEST", "INVALID_OTP"}:
+            return False
+        form_err = body.get("formError") or body.get("errorMessage")
+        if form_err:
+            return False
+    return True
+
+
+def _extract_auth_session_id(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    for key in ("inAuthSessionID", "in_auth_session_id", "sessionId", "session_id"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    container = body.get("formContainer") or body.get("data")
+    if isinstance(container, dict):
+        for key in ("inAuthSessionID", "in_auth_session_id", "sessionId", "session_id"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_web_session_token(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    for key in ("webSessionToken", "web_session_token", "token"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    data = body.get("data")
+    if isinstance(data, dict):
+        for key in ("webSessionToken", "web_session_token", "token"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
 
 
 def get_user_session(user_id: int) -> dict:
@@ -967,21 +1015,51 @@ async def _start_dot_otp_step(
     dot_email = generate_unique_dot_email(base_email, used_variants=used_dots)
     used_dots.append(dot_email)
 
+    arkose_token = os.getenv("UBER_ARKOSE_TOKEN", "").strip()
+    state_token = os.getenv("UBER_STATE_TOKEN", "").strip()
+
+    email_res = submit_email_form(
+        email=dot_email,
+        arkose_token=arkose_token,
+        state_token=state_token,
+    )
+
+    if not _is_api_success(email_res):
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        err_detail = email_res.get("error") or f"HTTP {email_res.get('status_code')}"
+        await reply_target.reply_text(
+            text=(
+                "<b>OTP Dispatch Failed</b>\n\n"
+                f"Original Email: <b>{base_email}</b>\n"
+                f"Dot Variant Attempted: <b>{dot_email}</b>\n"
+                f"Reason: <code>{err_detail}</code>\n\n"
+                "No OTP was delivered and no account was created."
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
+
+    real_auth_sid = _extract_auth_session_id(email_res.get("body"))
     sess["saved_email"] = base_email
     sess["used_dot_emails"] = used_dots
     sess["flow_step"] = "awaiting_otp"
     sess["pending_auth"] = {
         "base_email": base_email,
         "dot_email": dot_email,
+        "in_auth_session_id": real_auth_sid or "",
+        "email_response": email_res.get("body"),
     }
     persist_uber_user_session(user_id, sess)
 
     await reply_target.reply_text(
         text=(
-            "<b>Email Saved &amp; OTP Dispatched</b>\n\n"
+            "<b>Email Saved &amp; OTP Request Sent</b>\n\n"
             f"Original Email: <b>{base_email}</b>\n"
             f"OTP Target Address (Dot Variant): <b>{dot_email}</b>\n\n"
-            "Please note: The OTP is dispatched to the dot-variant address shown above, "
+            "Please note: The OTP request was sent for the dot-variant address shown above, "
             "while delivery arrives in your main email inbox.\n\n"
             "Please enter the <b>4-digit OTP code</b> you received."
         ),
@@ -1035,14 +1113,28 @@ async def _finalize_account_and_extract_auth(
     reply_target,
 ) -> None:
     sess = get_user_session(user_id)
-    sess["saved_name"] = {"first_name": first_name.strip(), "last_name": last_name.strip()}
     pending = dict(sess.get("pending_auth") or {})
+    in_auth_sid = str(pending.get("in_auth_session_id") or "").strip()
 
-    in_auth_sid = str(pending.get("in_auth_session_id") or f"sess_{uuid.uuid4().hex[:12]}")
-    analytics_sid = str(pending.get("analytics_session_id") or str(uuid.uuid4()))
-    marketing_id = str(pending.get("marketing_id") or str(uuid.uuid4()))
-    disclosure_uuid = str(pending.get("disclosure_version_uuid") or str(uuid.uuid4()))
-    web_session_token = str(pending.get("web_session_token") or f"wst_{uuid.uuid4().hex}")
+    if not in_auth_sid:
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        await reply_target.reply_text(
+            text=(
+                "<b>Authentication Session Missing</b>\n\n"
+                "A valid server auth session ID was not returned by the OTP/auth step. "
+                "Account creation was aborted without creating any invalid session."
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
+
+    analytics_sid = str(pending.get("analytics_session_id") or "")
+    marketing_id = str(pending.get("marketing_id") or "")
+    disclosure_uuid = str(pending.get("disclosure_version_uuid") or "")
+    web_session_token = str(pending.get("web_session_token") or "")
 
     name_res = submit_full_name(
         in_auth_session_id=in_auth_sid,
@@ -1051,18 +1143,73 @@ async def _finalize_account_and_extract_auth(
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
     )
+    if not _is_api_success(name_res):
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        await reply_target.reply_text(
+            text=(
+                "<b>Name Submission Failed</b>\n\n"
+                f"Status: <code>{name_res.get('status_code')}</code>\n"
+                f"Error: <code>{name_res.get('error') or name_res.get('body')}</code>\n\n"
+                "Account creation stopped."
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
+
     legal_res = submit_legal_confirmation(
         in_auth_session_id=in_auth_sid,
         disclosure_version_uuid=disclosure_uuid,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
     )
+    if not _is_api_success(legal_res):
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        await reply_target.reply_text(
+            text=(
+                "<b>Legal Confirmation Failed</b>\n\n"
+                f"Status: <code>{legal_res.get('status_code')}</code>\n"
+                f"Error: <code>{legal_res.get('error') or legal_res.get('body')}</code>\n\n"
+                "Account creation stopped."
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
+
+    real_web_token = _extract_web_session_token(legal_res.get("body")) or web_session_token
     web_sess_res = verify_web_session(
         in_auth_session_id=in_auth_sid,
-        web_session_token=web_session_token,
+        web_session_token=real_web_token,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
     )
+    if not _is_api_success(web_sess_res):
+        sess["flow_step"] = None
+        sess["pending_auth"] = {}
+        persist_uber_user_session(user_id, sess)
+        await reply_target.reply_text(
+            text=(
+                "<b>Web Session Verification Failed</b>\n\n"
+                f"Status: <code>{web_sess_res.get('status_code')}</code>\n"
+                f"Error: <code>{web_sess_res.get('error') or web_sess_res.get('body')}</code>\n\n"
+                "Account creation stopped."
+            ),
+            parse_mode="HTML",
+            reply_markup=build_post_verification_reply_keyboard(),
+        )
+        return
+
+    sess["saved_name"] = {"first_name": first_name.strip(), "last_name": last_name.strip()}
+    final_web_token = _extract_web_session_token(web_sess_res.get("body")) or real_web_token
+    cookie_str = str(pending.get("cookie_header") or "")
+
+    wallet_info = get_wallet_home(cookie_header=cookie_str) if cookie_str else {}
+    wallet_bal = wallet_info.get("balance")
 
     acc_id = f"acc_{uuid.uuid4().hex[:10]}"
     base_email_val = str(pending.get("base_email") or sess.get("saved_email") or "")
@@ -1074,11 +1221,12 @@ async def _finalize_account_and_extract_auth(
         "first_name": first_name.strip(),
         "last_name": last_name.strip(),
         "in_auth_session_id": in_auth_sid,
-        "web_session_token": web_session_token,
-        "cookie_header": pending.get("cookie_header") or f"sid={uuid.uuid4().hex}; jwt-session={uuid.uuid4().hex}",
-        "wallet_balance": "₹0.00",
+        "web_session_token": final_web_token,
+        "cookie_header": cookie_str,
+        "wallet_balance": wallet_bal,
         "created_at": datetime.datetime.utcnow().isoformat() + "Z",
         "step_status": {
+            "otp": pending.get("otp_status_code"),
             "name": name_res.get("status_code"),
             "legal": legal_res.get("status_code"),
             "web_session": web_sess_res.get("status_code"),
@@ -1097,7 +1245,7 @@ async def _finalize_account_and_extract_auth(
     auth_json_str = json.dumps(extracted_auth, indent=2)
     await reply_target.reply_text(
         text=(
-            "<b>Account Created &amp; Auth Session Extracted</b>\n\n"
+            "<b>Account Verified &amp; Auth Session Extracted</b>\n\n"
             f"Account / Session ID: <code>{acc_id}</code>\n"
             f"Name: <b>{first_name.strip()} {last_name.strip()}</b>\n\n"
             f"<pre>{auth_json_str}</pre>\n\n"
@@ -1121,7 +1269,7 @@ async def handle_my_account_entry(update: Update, context: ContextTypes.DEFAULT_
         await msg.reply_text(
             text=(
                 "<b>My Account</b>\n\n"
-                "No active sessions found yet. Create an account first to view active sessions here."
+                "No active sessions found yet. Complete account verification first to view active sessions here."
             ),
             parse_mode="HTML",
             reply_markup=build_post_verification_reply_keyboard(),
@@ -1159,7 +1307,7 @@ async def handle_my_account_entry(update: Update, context: ContextTypes.DEFAULT_
             "<b>My Account — Active Sessions</b>\n\n"
             "Each active session provides three controls:\n"
             "1. <b>ID (Mini Web)</b> — Opens that account's dedicated Mini Web view.\n"
-            "2. <b>Export Auth</b> — Copies/exports that account's auth session.\n"
+            "2. <b>Export Auth</b> — Retrieves that account's stored auth session.\n"
             "3. <b>Delete</b> — Deletes the session after confirmation."
         ),
         parse_mode="HTML",
@@ -1472,15 +1620,43 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
                 parse_mode="HTML",
             )
             return
+
         pending = dict(sess.get("pending_auth") or {})
-        pending["otp_code"] = otp_digits
-        pending["in_auth_session_id"] = pending.get("in_auth_session_id") or f"auth_{uuid.uuid4().hex[:12]}"
-        verify_email_otp(
-            in_auth_session_id=pending["in_auth_session_id"],
+        in_auth_sid = str(pending.get("in_auth_session_id") or "").strip()
+        if not in_auth_sid:
+            sess["flow_step"] = None
+            sess["pending_auth"] = {}
+            persist_uber_user_session(user.id, sess)
+            await msg.reply_text(
+                text="<b>Invalid Auth State</b>\n\nNo active auth session ID found. Please start Create Account again.",
+                parse_mode="HTML",
+                reply_markup=build_post_verification_reply_keyboard(),
+            )
+            return
+
+        otp_res = verify_email_otp(
+            in_auth_session_id=in_auth_sid,
             email_otp_code=otp_digits,
-            analytics_session_id=pending.get("analytics_session_id") or str(uuid.uuid4()),
-            marketing_id=pending.get("marketing_id") or str(uuid.uuid4()),
+            analytics_session_id=str(pending.get("analytics_session_id") or ""),
+            marketing_id=str(pending.get("marketing_id") or ""),
         )
+        if not _is_api_success(otp_res):
+            await msg.reply_text(
+                text=(
+                    "<b>OTP Verification Failed</b>\n\n"
+                    f"Status: <code>{otp_res.get('status_code')}</code>\n"
+                    f"Details: <code>{otp_res.get('error') or otp_res.get('body')}</code>\n\n"
+                    "Please check your 4-digit OTP and try again."
+                ),
+                parse_mode="HTML",
+            )
+            return
+
+        pending["otp_code"] = otp_digits
+        pending["otp_status_code"] = otp_res.get("status_code")
+        next_sid = _extract_auth_session_id(otp_res.get("body"))
+        if next_sid:
+            pending["in_auth_session_id"] = next_sid
         sess["pending_auth"] = pending
         persist_uber_user_session(user.id, sess)
         await _prompt_name_step(user.id, msg)
@@ -3426,7 +3602,7 @@ def get_wallet_home(
             expanded = card.get("expandedCardItem") if isinstance(card.get("expandedCardItem"), dict) else {}
             primary_action = expanded.get("primaryAction") if isinstance(expanded.get("primaryAction"), dict) else {}
             action_data = primary_action.get("actionData") if isinstance(primary_action.get("actionData"), dict) else {}
-            open_details = action_data.get("openAccountDetails") if isinstance(action_data.get("openAccountDetails"), dict) else {}
+            open_details = action_data.get("openAccountDetails") if isinstance(open_details.get("openAccountDetails"), dict) else {}
             descriptor = open_details.get("accountDescriptor") if isinstance(open_details.get("accountDescriptor"), dict) else {}
 
             card_product = descriptor.get("productId") or meta.get("productId")
@@ -4016,38 +4192,55 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GBX Uber Pro</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800&display=swap"
+    rel="stylesheet"
+  />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root[data-theme="dark"] {
-      --bg: #0b1020;
-      --card: #131b33;
-      --card-2: #1a2444;
-      --text: #f3f6ff;
-      --muted: #9aa7c7;
-      --border: #26335c;
+      --bg: #070b17;
+      --bg-grad: radial-gradient(circle at 12% 0%, rgba(59, 130, 246, 0.18), transparent 45%),
+                 radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.12), transparent 40%),
+                 #070b17;
+      --card: rgba(16, 24, 48, 0.88);
+      --card-2: rgba(24, 35, 68, 0.92);
+      --text: #f5f8ff;
+      --muted: #98a8cc;
+      --border: rgba(148, 163, 184, 0.18);
       --accent: #3b82f6;
-      --success: #16a34a;
-      --danger: #dc2626;
+      --accent-glow: rgba(59, 130, 246, 0.28);
+      --success: #10b981;
+      --danger: #ef4444;
     }
     :root[data-theme="light"] {
-      --bg: #f4f7fc;
-      --card: #ffffff;
-      --card-2: #eef3fb;
-      --text: #0f172a;
-      --muted: #475569;
-      --border: #dbe3f0;
+      --bg: #eef3fb;
+      --bg-grad: radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.12), transparent 45%),
+                 radial-gradient(circle at 88% 8%, rgba(21, 128, 61, 0.10), transparent 40%),
+                 #eef3fb;
+      --card: rgba(255, 255, 255, 0.92);
+      --card-2: rgba(241, 245, 252, 0.96);
+      --text: #0b1324;
+      --muted: #4b5d7a;
+      --border: rgba(15, 23, 42, 0.12);
       --accent: #2563eb;
+      --accent-glow: rgba(37, 99, 235, 0.18);
       --success: #15803d;
-      --danger: #b91c1c;
+      --danger: #dc2626;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 0 0 82px 0;
-      font-family: Inter, system-ui, -apple-system, sans-serif;
-      background: var(--bg);
+      padding: 0 0 88px 0;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: var(--bg-grad);
+      background-color: var(--bg);
       color: var(--text);
+      min-height: 100vh;
     }
+    .mono { font-family: 'JetBrains Mono', monospace; }
     .topbar {
       position: sticky;
       top: 0;
@@ -4058,93 +4251,102 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       gap: 8px;
       padding: 12px 14px;
       background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
     }
-    .brand { font-weight: 800; font-size: 16px; letter-spacing: 0.2px; }
-    .top-controls {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-      justify-content: flex-end;
+    .brand {
+      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
+      font-weight: 800;
+      font-size: 16.5px;
+      letter-spacing: 0.4px;
+      background: linear-gradient(90deg, var(--accent), var(--success));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      white-space: nowrap;
     }
+    .top-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
     .pill {
-      padding: 5px 9px;
+      padding: 5px 10px;
       border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
       background: var(--card-2);
       border: 1px solid var(--border);
       color: var(--text);
-      max-width: 140px;
+      max-width: 135px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
     .btn {
       border: none;
-      border-radius: 8px;
-      padding: 7px 10px;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-family: 'Plus Jakarta Sans', sans-serif;
       font-size: 12px;
       font-weight: 700;
       color: #fff;
       cursor: pointer;
     }
-    .btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .btn-blue { background: var(--accent); }
-    .btn-green { background: var(--success); }
-    .btn-red { background: var(--danger); }
-    .btn-ghost {
-      background: var(--card-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-blue { background: linear-gradient(135deg, #3b82f6, #2563eb); }
+    .btn-green { background: linear-gradient(135deg, #10b981, #059669); }
+    .btn-red { background: linear-gradient(135deg, #ef4444, #dc2626); }
+    .btn-ghost { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
     .container { padding: 14px; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px;
+      border-radius: 16px;
+      padding: 16px;
       margin-bottom: 12px;
     }
-    .title { font-size: 15px; font-weight: 700; margin: 0 0 8px 0; }
-    .muted { color: var(--muted); font-size: 13px; line-height: 1.45; }
+    .title {
+      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
+      font-size: 15.5px;
+      font-weight: 800;
+      margin: 0 0 10px 0;
+    }
+    .muted { color: var(--muted); font-size: 13px; line-height: 1.55; }
     .acc-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 10px;
-      border-radius: 10px;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 12px;
       background: var(--card-2);
       border: 1px solid var(--border);
-      margin-top: 8px;
+      margin-top: 10px;
     }
-    .subtabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .subtabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 4px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
     .subtab-btn {
       flex: 1;
       padding: 9px;
       border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--text);
+      border: none;
+      background: transparent;
+      color: var(--muted);
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
     }
-    .subtab-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-    }
+    .subtab-btn.active { background: var(--accent); color: #fff; }
     .modal-backdrop {
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(2, 6, 17, 0.72);
       z-index: 40;
       align-items: center;
       justify-content: center;
@@ -4159,44 +4361,42 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       z-index: 30;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      padding: 8px 10px;
+      gap: 8px;
+      padding: 10px 12px;
       background: var(--card);
       border-top: 1px solid var(--border);
     }
     .nav-btn {
-      padding: 10px 6px;
-      border-radius: 10px;
+      padding: 11px 8px;
+      border-radius: 12px;
       border: 1px solid var(--border);
       background: var(--card-2);
-      color: var(--text);
-      font-weight: 700;
+      color: var(--muted);
+      font-weight: 800;
       font-size: 13px;
       cursor: pointer;
     }
-    .nav-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-    }
+    .nav-btn.active { background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; }
     .hidden { display: none; }
     input {
       width: 100%;
-      padding: 9px 10px;
-      border-radius: 8px;
+      padding: 11px 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--card-2);
       color: var(--text);
       margin-top: 6px;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
     .wallet-box {
-      margin-top: 10px;
-      padding: 10px;
-      border-radius: 10px;
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
       background: var(--card-2);
       border: 1px solid var(--border);
     }
+    .kv-row { padding: 4px 0; border-bottom: 1px dashed var(--border); }
+    .kv-row:last-child { border-bottom: none; }
   </style>
 </head>
 <body>
@@ -4208,104 +4408,64 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>Profile</button>
     </div>
   </div>
-
   <div class="container">
-    <!-- TAB 1: UBER -->
     <section id="tab-uber">
       <div class="card">
         <div class="title">Uber Ride Workspace</div>
-        <div class="muted">Active Account: <strong id="uberActiveAccountText">No Account</strong></div>
+        <div class="muted">Active Account: <strong id="uberActiveAccountText" class="mono">No Account</strong></div>
         <input id="pickupInput" type="text" placeholder="Pickup location" />
         <input id="dropInput" type="text" placeholder="Drop location" />
         <button class="btn btn-green" onclick="saveRideDraft()">Sync Ride State with Bot</button>
-        <div id="rideActionResult" class="muted" style="margin-top: 8px;"></div>
+        <div id="rideActionResult" class="muted" style="margin-top: 10px;"></div>
       </div>
     </section>
-
-    <!-- TAB 2: MY RIDE -->
     <section id="tab-ride" class="hidden">
       <div class="subtabs">
         <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">This Account</button>
         <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">All Account</button>
       </div>
-      <div id="rideListBox" class="card">
-        <div class="title">Ride Status</div>
-        <div class="muted">Loading ride records...</div>
-      </div>
+      <div id="rideListBox" class="card"><div class="title">Ride Status</div><div class="muted">Loading ride records...</div></div>
     </section>
-
-    <!-- TAB 3: ACCOUNT -->
     <section id="tab-account" class="hidden">
-      <div class="card">
-        <div class="title">Telegram Profile</div>
-        <div id="tgProfileBox" class="muted">Loading Telegram profile...</div>
-      </div>
-      <div class="card">
-        <div class="title">Your Account</div>
-        <div id="yourAccountsBox" class="muted">Loading saved accounts...</div>
-      </div>
+      <div class="card"><div class="title">Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
+      <div class="card"><div class="title">Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
     </section>
   </div>
-
-  <!-- UBER ACCOUNT PROFILE MODAL -->
   <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
     <div class="card" style="width: 100%; max-width: 420px;" onclick="event.stopPropagation()">
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <div class="title" style="margin: 0;">Uber Account Profile</div>
         <button class="btn btn-red" onclick="closeUberProfile()">Close</button>
       </div>
-      <div id="uberProfileBody" class="muted" style="margin-top: 10px;"></div>
+      <div id="uberProfileBody" class="muted" style="margin-top: 12px;"></div>
     </div>
   </div>
-
   <nav class="bottom-nav">
     <button id="nav-uber" class="nav-btn active" onclick="switchTab('uber')">Uber</button>
     <button id="nav-ride" class="nav-btn" onclick="switchTab('ride')">My Ride</button>
     <button id="nav-account" class="nav-btn" onclick="switchTab('account')">Account</button>
   </nav>
-
   <script>
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    if (tg) {
-      tg.ready();
-      tg.expand();
-    }
-
-    let APP_STATE = {
-      telegram_user: {},
-      active_accounts: [],
-      selected_account: null,
-      ride_history: [],
-      mini_web_theme: "dark"
-    };
+    if (tg) { tg.ready(); tg.expand(); }
+    let APP_STATE = { telegram_user: {}, active_accounts: [], selected_account: null, ride_history: [], mini_web_theme: "dark" };
     let currentRideSubtab = "this";
-
     function applyTheme(theme) {
       const t = theme === "light" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", t);
       APP_STATE.mini_web_theme = t;
     }
-
     async function toggleTheme() {
       const nextTheme = APP_STATE.mini_web_theme === "dark" ? "light" : "dark";
       applyTheme(nextTheme);
       await apiCall("/api/miniweb/theme", { theme: nextTheme });
     }
-
-    function getInitData() {
-      return tg && tg.initData ? tg.initData : "";
-    }
-
+    function getInitData() { return tg && tg.initData ? tg.initData : ""; }
     async function apiCall(path, body = {}) {
       const payload = Object.assign({}, body, { init_data: getInitData() });
-      const res = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       return await res.json();
     }
-
     function switchTab(tabName) {
       ["uber", "ride", "account"].forEach((t) => {
         document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabName);
@@ -4313,191 +4473,92 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
       });
       renderAll();
     }
-
     function switchRideSubtab(sub) {
       currentRideSubtab = sub;
       document.getElementById("subtab-this").classList.toggle("active", sub === "this");
       document.getElementById("subtab-all").classList.toggle("active", sub === "all");
       renderRides();
     }
-
     function openUberProfile() {
       const acc = APP_STATE.selected_account;
       if (!acc) return;
       const fullName = ((acc.first_name || "") + " " + (acc.last_name || "")).trim() || acc.account_name || "Uber User";
-      const balance = acc.wallet_balance || "₹0.00";
+      const balance = acc.wallet_balance || "N/A";
       document.getElementById("uberProfileBody").innerHTML = `
-        <div><strong>Name:</strong> ${fullName}</div>
-        <div style="margin-top: 6px;"><strong>Email:</strong> ${acc.email || "-"}</div>
-        <div style="margin-top: 6px;"><strong>Account ID:</strong> ${acc.account_id || "-"}</div>
-        <div class="wallet-box">
-          <div><strong>Wallet</strong></div>
-          <div style="margin-top: 4px;">Balance: <strong>${balance}</strong></div>
-        </div>
+        <div class="kv-row"><strong>Name:</strong> ${fullName}</div>
+        <div class="kv-row"><strong>Email:</strong> ${acc.email || "-"}</div>
+        <div class="kv-row"><strong>Account ID:</strong> <span class="mono">${acc.account_id || "-"}</span></div>
+        <div class="wallet-box"><div><strong>Wallet</strong></div><div style="margin-top: 6px;">Balance: <strong class="mono">${balance}</strong></div></div>
       `;
       document.getElementById("uberProfileModal").classList.add("open");
     }
-
-    function closeUberProfile() {
-      document.getElementById("uberProfileModal").classList.remove("open");
-    }
-
+    function closeUberProfile() { document.getElementById("uberProfileModal").classList.remove("open"); }
     function renderHeader() {
       const acc = APP_STATE.selected_account;
       const badge = document.getElementById("topAccountBadge");
       const profileBtn = document.getElementById("uberProfileBtn");
       const activeText = document.getElementById("uberActiveAccountText");
-
       if (acc) {
         const label = acc.account_name || acc.email || acc.account_id;
-        badge.textContent = label;
-        activeText.textContent = label;
-        profileBtn.disabled = false;
+        badge.textContent = label; activeText.textContent = label; profileBtn.disabled = false;
       } else {
-        badge.textContent = "No Account";
-        activeText.textContent = "No Account";
-        profileBtn.disabled = true;
+        badge.textContent = "No Account"; activeText.textContent = "No Account"; profileBtn.disabled = true;
       }
     }
-
     function renderAccountTab() {
       const u = APP_STATE.telegram_user || {};
       document.getElementById("tgProfileBox").innerHTML = `
-        <div><strong>User ID:</strong> ${u.id || "-"}</div>
-        <div><strong>Username:</strong> ${u.username ? "@" + u.username : "-"}</div>
-        <div><strong>First Name:</strong> ${u.first_name || "-"}</div>
-        <div><strong>Last Name:</strong> ${u.last_name || "-"}</div>
-        <div><strong>Language:</strong> ${u.language_code || "-"}</div>
+        <div class="kv-row"><strong>User ID:</strong> <span class="mono">${u.id || "-"}</span></div>
+        <div class="kv-row"><strong>Username:</strong> ${u.username ? "@" + u.username : "-"}</div>
+        <div class="kv-row"><strong>First Name:</strong> ${u.first_name || "-"}</div>
+        <div class="kv-row"><strong>Last Name:</strong> ${u.last_name || "-"}</div>
+        <div class="kv-row"><strong>Language:</strong> ${u.language_code || "-"}</div>
       `;
-
       const list = APP_STATE.active_accounts || [];
       const box = document.getElementById("yourAccountsBox");
-      if (!list.length) {
-        box.innerHTML = "<div class='muted'>No Account</div>";
-        return;
-      }
-
+      if (!list.length) { box.innerHTML = "<div class='muted'>No Account</div>"; return; }
       const selId = APP_STATE.selected_account ? APP_STATE.selected_account.account_id : null;
-      box.innerHTML = list
-        .map((acc) => {
-          const isCurrent = acc.account_id === selId;
-          const name = acc.account_name || acc.email || acc.account_id;
-          return `
-            <div class="acc-item">
-              <div>
-                <div><strong>${name}</strong></div>
-                <div class="muted">${acc.email || ""}</div>
-              </div>
-              <button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">
-                ${isCurrent ? "Active" : "Switch"}
-              </button>
-            </div>
-          `;
-        })
-        .join("");
+      box.innerHTML = list.map((acc) => {
+        const isCurrent = acc.account_id === selId;
+        const name = acc.account_name || acc.email || acc.account_id;
+        return `<div class="acc-item"><div><div><strong>${name}</strong></div><div class="muted">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "Active" : "Switch"}</button></div>`;
+      }).join("");
     }
-
     function renderRides() {
       const box = document.getElementById("rideListBox");
       const allRides = APP_STATE.ride_history || [];
       const selAcc = APP_STATE.selected_account;
-
       if (currentRideSubtab === "this") {
-        if (!selAcc) {
-          box.innerHTML = "<div class='title'>This Account</div><div class='muted'>No Account connected.</div>";
-          return;
-        }
+        if (!selAcc) { box.innerHTML = "<div class='title'>This Account</div><div class='muted'>No Account connected.</div>"; return; }
         const filtered = allRides.filter((r) => r.account_id === selAcc.account_id);
-        box.innerHTML = `
-          <div class="title">This Account (${selAcc.email || selAcc.account_id})</div>
-          ${
-            filtered.length
-              ? filtered
-                  .map(
-                    (r) => `
-                  <div class="acc-item">
-                    <div>
-                      <div><strong>Ride:</strong> ${r.ride_id || "-"}</div>
-                      <div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div>
-                      <div class="muted">Status: ${r.status || "Pending"}</div>
-                    </div>
-                  </div>
-                `
-                  )
-                  .join("")
-              : "<div class='muted'>No ride activity for this connected account yet.</div>"
-          }
-        `;
+        box.innerHTML = `<div class="title">This Account (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div><div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div><div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div><div class="muted">Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No ride activity for this connected account yet.</div>");
       } else {
-        box.innerHTML = `
-          <div class="title">All Account Rides</div>
-          ${
-            allRides.length
-              ? allRides
-                  .map(
-                    (r) => `
-                  <div class="acc-item">
-                    <div>
-                      <div><strong>Ride:</strong> ${r.ride_id || "-"}</div>
-                      <div class="muted">Account: ${r.account_id || "-"} | Email: ${r.email || "-"}</div>
-                      <div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div>
-                      <div class="muted">Status: ${r.status || "Pending"}</div>
-                    </div>
-                  </div>
-                `
-                  )
-                  .join("")
-              : "<div class='muted'>No rides recorded across accounts yet.</div>"
-          }
-        `;
+        box.innerHTML = `<div class="title">All Account Rides</div>` + (allRides.length ? allRides.map((r) => `<div class="acc-item"><div><div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div><div class="muted">Account: <span class="mono">${r.account_id || "-"}</span> | Email: ${r.email || "-"}</div><div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div><div class="muted">Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
       }
     }
-
-    function renderAll() {
-      applyTheme(APP_STATE.mini_web_theme);
-      renderHeader();
-      renderAccountTab();
-      renderRides();
-    }
-
+    function renderAll() { applyTheme(APP_STATE.mini_web_theme); renderHeader(); renderAccountTab(); renderRides(); }
     async function selectAccount(accountId) {
       const data = await apiCall("/api/miniweb/switch-account", { account_id: accountId });
-      if (data && data.ok && data.state) {
-        APP_STATE = data.state;
-        renderAll();
-      }
+      if (data && data.ok && data.state) { APP_STATE = data.state; renderAll(); }
     }
-
     async function saveRideDraft() {
       const pickup = document.getElementById("pickupInput").value.trim();
       const drop = document.getElementById("dropInput").value.trim();
       const data = await apiCall("/api/miniweb/ride-sync", { pickup, drop });
       const out = document.getElementById("rideActionResult");
-      if (data && data.ok) {
-        if (data.state) APP_STATE = data.state;
-        renderAll();
-        out.textContent = "Synced with Bot & Firebase (uber/).";
-      } else {
-        out.textContent = (data && data.error) || "Unable to sync ride state.";
-      }
+      if (data && data.ok) { if (data.state) APP_STATE = data.state; renderAll(); out.textContent = "Synced with Bot & Firebase (uber/)."; }
+      else { out.textContent = (data && data.error) || "Unable to sync ride state."; }
     }
-
     async function loadBootstrap() {
       const params = new URLSearchParams(window.location.search);
       const qAcc = params.get("account_id") || "";
       const qTab = params.get("tab") || "uber";
       const data = await apiCall("/api/miniweb/bootstrap", { account_id: qAcc });
-      if (data && data.ok && data.state) {
-        APP_STATE = data.state;
-      } else if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) {
-        APP_STATE.telegram_user = tg.initDataUnsafe.user;
-      }
+      if (data && data.ok && data.state) { APP_STATE = data.state; }
+      else if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) { APP_STATE.telegram_user = tg.initDataUnsafe.user; }
       renderAll();
-      if (["uber", "ride", "account"].includes(qTab)) {
-        switchTab(qTab);
-      }
+      if (["uber", "ride", "account"].includes(qTab)) { switchTab(qTab); }
     }
-
     loadBootstrap();
   </script>
 </body>
