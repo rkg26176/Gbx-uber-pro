@@ -448,6 +448,12 @@ def generate_unique_dot_email(base_email: str, used_variants: list[str] | None =
     return f"{raw_letters}@{domain_part}"
 
 
+def _sanitize_person_name(raw_name: str, fallback: str = "User") -> str:
+    cleaned = re.sub(r"[^A-Za-z\s'-]", "", str(raw_name or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned if cleaned else fallback
+
+
 def _is_api_success(res: dict) -> bool:
     if not isinstance(res, dict) or res.get("error"):
         return False
@@ -456,6 +462,8 @@ def _is_api_success(res: dict) -> bool:
         return False
     body = res.get("body")
     if isinstance(body, dict):
+        if body.get("screenErrors"):
+            return False
         if body.get("error") or body.get("code") in {"UNAUTHORIZED", "FORBIDDEN", "BAD_REQUEST", "INVALID_OTP"}:
             return False
         form_err = body.get("formError") or body.get("errorMessage")
@@ -471,13 +479,60 @@ def _extract_auth_session_id(body: object) -> str | None:
         val = body.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    container = body.get("formContainer") or body.get("data")
-    if isinstance(container, dict):
-        for key in ("inAuthSessionID", "in_auth_session_id", "sessionId", "session_id"):
-            val = container.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+    for wrap_key in ("formContainer", "form", "data"):
+        container = body.get(wrap_key)
+        if isinstance(container, dict):
+            for key in ("inAuthSessionID", "in_auth_session_id", "sessionId", "session_id"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
     return None
+
+
+def _extract_next_screen_meta(body: object) -> dict:
+    """
+    Uber silk-screen response se agle screen ka exact flowType, screenType,
+    eventType, fieldTypes, aur disclosureVersionUUID nikalta hai.
+    """
+    meta: dict = {
+        "in_auth_session_id": _extract_auth_session_id(body),
+        "flow_type": None,
+        "screen_type": None,
+        "event_type": None,
+        "field_types": [],
+        "disclosure_version_uuid": None,
+    }
+    if not isinstance(body, dict):
+        return meta
+
+    form_obj = body.get("form") or body.get("formContainer") or body.get("data") or body
+    if isinstance(form_obj, dict):
+        if isinstance(form_obj.get("flowType"), str):
+            meta["flow_type"] = form_obj["flowType"]
+        screens = form_obj.get("screens")
+        if isinstance(screens, list) and screens:
+            first_scr = screens[0] if isinstance(screens[0], dict) else {}
+            if isinstance(first_scr.get("screenType"), str):
+                meta["screen_type"] = first_scr["screenType"]
+            events = first_scr.get("events")
+            if isinstance(events, list) and events and isinstance(events[0], dict):
+                if isinstance(events[0].get("eventType"), str):
+                    meta["event_type"] = events[0]["eventType"]
+            fields = first_scr.get("fields")
+            if isinstance(fields, list):
+                for fld in fields:
+                    if isinstance(fld, dict):
+                        ft = fld.get("fieldType")
+                        if isinstance(ft, str):
+                            meta["field_types"].append(ft)
+                        if isinstance(fld.get("disclosureVersionUUID"), str):
+                            meta["disclosure_version_uuid"] = fld["disclosureVersionUUID"]
+                        disclosures = fld.get("disclosures") or fld.get("legalConfirmations")
+                        if isinstance(disclosures, list) and disclosures and isinstance(disclosures[0], dict):
+                            du = disclosures[0].get("disclosureVersionUUID")
+                            if isinstance(du, str):
+                                meta["disclosure_version_uuid"] = du
+    return meta
 
 
 def _extract_web_session_token(body: object) -> str | None:
@@ -487,12 +542,21 @@ def _extract_web_session_token(body: object) -> str | None:
         val = body.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    data = body.get("data")
+    data = body.get("data") or body.get("form")
     if isinstance(data, dict):
         for key in ("webSessionToken", "web_session_token", "token"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+        screens = data.get("screens")
+        if isinstance(screens, list):
+            for scr in screens:
+                if isinstance(scr, dict) and isinstance(scr.get("fields"), list):
+                    for fld in scr["fields"]:
+                        if isinstance(fld, dict):
+                            wst = fld.get("webSessionToken") or fld.get("defaultValue")
+                            if isinstance(wst, str) and wst.strip():
+                                return wst.strip()
     return None
 
 
@@ -1042,14 +1106,17 @@ async def _start_dot_otp_step(
         )
         return
 
-    real_auth_sid = _extract_auth_session_id(email_res.get("body"))
+    next_meta = _extract_next_screen_meta(email_res.get("body"))
+    real_auth_sid = next_meta.get("in_auth_session_id") or ""
     sess["saved_email"] = base_email
     sess["used_dot_emails"] = used_dots
     sess["flow_step"] = "awaiting_otp"
     sess["pending_auth"] = {
         "base_email": base_email,
         "dot_email": dot_email,
-        "in_auth_session_id": real_auth_sid or "",
+        "in_auth_session_id": real_auth_sid,
+        "next_screen_meta": next_meta,
+        "cookie_header": email_res.get("cookie_header") or "",
         "email_response": email_res.get("body"),
     }
     persist_uber_user_session(user_id, sess)
@@ -1131,18 +1198,49 @@ async def _finalize_account_and_extract_auth(
         )
         return
 
+    clean_first = _sanitize_person_name(first_name, fallback="User")
+    clean_last = _sanitize_person_name(last_name, fallback="Member")
+
     analytics_sid = str(pending.get("analytics_session_id") or "")
     marketing_id = str(pending.get("marketing_id") or "")
-    disclosure_uuid = str(pending.get("disclosure_version_uuid") or "")
-    web_session_token = str(pending.get("web_session_token") or "")
+    cookie_str = str(pending.get("cookie_header") or "")
+    next_meta = pending.get("next_screen_meta") if isinstance(pending.get("next_screen_meta"), dict) else {}
+
+    expected_flow = next_meta.get("flow_type") or "PROGRESSIVE_SIGN_UP"
+    expected_screen = next_meta.get("screen_type") or "FULL_NAME_PROGRESSIVE"
+    expected_event = next_meta.get("event_type") or "TypeInputNewUserFullName"
+    expected_fields = next_meta.get("field_types") or []
 
     name_res = submit_full_name(
         in_auth_session_id=in_auth_sid,
-        first_name=first_name.strip(),
-        last_name=last_name.strip(),
+        first_name=clean_first,
+        last_name=clean_last,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
+        flow_type=expected_flow,
+        screen_type=expected_screen,
+        event_type=expected_event,
+        field_types=expected_fields,
     )
+
+    # Fallback retry if server expects SIGN_UP / FULL_NAME instead of PROGRESSIVE_SIGN_UP
+    if not _is_api_success(name_res) and "UNEXPECTED_ANSWER_TYPE" in json.dumps(name_res.get("body") or ""):
+        alt_flow = "SIGN_UP" if expected_flow != "SIGN_UP" else "PROGRESSIVE_SIGN_UP"
+        alt_screen = "FULL_NAME" if expected_screen == "FULL_NAME_PROGRESSIVE" else "FULL_NAME_PROGRESSIVE"
+        name_res = submit_full_name(
+            in_auth_session_id=in_auth_sid,
+            first_name=clean_first,
+            last_name=clean_last,
+            analytics_session_id=analytics_sid,
+            marketing_id=marketing_id,
+            cookie_header=cookie_str,
+            flow_type=alt_flow,
+            screen_type=alt_screen,
+            event_type=expected_event,
+            field_types=expected_fields,
+        )
+
     if not _is_api_success(name_res):
         sess["flow_step"] = None
         sess["pending_auth"] = {}
@@ -1159,11 +1257,26 @@ async def _finalize_account_and_extract_auth(
         )
         return
 
+    if name_res.get("cookie_header"):
+        cookie_str = name_res["cookie_header"]
+
+    after_name_meta = _extract_next_screen_meta(name_res.get("body"))
+    if after_name_meta.get("in_auth_session_id"):
+        in_auth_sid = after_name_meta["in_auth_session_id"]
+
+    disclosure_uuid = str(
+        after_name_meta.get("disclosure_version_uuid")
+        or pending.get("disclosure_version_uuid")
+        or ""
+    )
+
     legal_res = submit_legal_confirmation(
         in_auth_session_id=in_auth_sid,
         disclosure_version_uuid=disclosure_uuid,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
+        flow_type=after_name_meta.get("flow_type") or "SIGN_UP",
     )
     if not _is_api_success(legal_res):
         sess["flow_step"] = None
@@ -1181,12 +1294,21 @@ async def _finalize_account_and_extract_auth(
         )
         return
 
-    real_web_token = _extract_web_session_token(legal_res.get("body")) or web_session_token
+    if legal_res.get("cookie_header"):
+        cookie_str = legal_res["cookie_header"]
+
+    after_legal_meta = _extract_next_screen_meta(legal_res.get("body"))
+    if after_legal_meta.get("in_auth_session_id"):
+        in_auth_sid = after_legal_meta["in_auth_session_id"]
+
+    real_web_token = _extract_web_session_token(legal_res.get("body")) or str(pending.get("web_session_token") or "")
     web_sess_res = verify_web_session(
         in_auth_session_id=in_auth_sid,
         web_session_token=real_web_token,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
+        flow_type=after_legal_meta.get("flow_type") or "SIGN_UP",
     )
     if not _is_api_success(web_sess_res):
         sess["flow_step"] = None
@@ -1204,9 +1326,11 @@ async def _finalize_account_and_extract_auth(
         )
         return
 
-    sess["saved_name"] = {"first_name": first_name.strip(), "last_name": last_name.strip()}
+    if web_sess_res.get("cookie_header"):
+        cookie_str = web_sess_res["cookie_header"]
+
+    sess["saved_name"] = {"first_name": clean_first, "last_name": clean_last}
     final_web_token = _extract_web_session_token(web_sess_res.get("body")) or real_web_token
-    cookie_str = str(pending.get("cookie_header") or "")
 
     wallet_info = get_wallet_home(cookie_header=cookie_str) if cookie_str else {}
     wallet_bal = wallet_info.get("balance")
@@ -1215,11 +1339,11 @@ async def _finalize_account_and_extract_auth(
     base_email_val = str(pending.get("base_email") or sess.get("saved_email") or "")
     extracted_auth = {
         "account_id": acc_id,
-        "account_name": f"{first_name.strip()} {last_name.strip()} ({base_email_val})",
+        "account_name": f"{clean_first} {clean_last} ({base_email_val})",
         "email": base_email_val,
         "dot_email": pending.get("dot_email"),
-        "first_name": first_name.strip(),
-        "last_name": last_name.strip(),
+        "first_name": clean_first,
+        "last_name": clean_last,
         "in_auth_session_id": in_auth_sid,
         "web_session_token": final_web_token,
         "cookie_header": cookie_str,
@@ -1247,7 +1371,7 @@ async def _finalize_account_and_extract_auth(
         text=(
             "<b>Account Verified &amp; Auth Session Extracted</b>\n\n"
             f"Account / Session ID: <code>{acc_id}</code>\n"
-            f"Name: <b>{first_name.strip()} {last_name.strip()}</b>\n\n"
+            f"Name: <b>{clean_first} {clean_last}</b>\n\n"
             f"<pre>{auth_json_str}</pre>\n\n"
             "Flow paused here as requested. Manage your sessions under <b>My Account</b> or open <b>Mini Web</b>."
         ),
@@ -1639,6 +1763,7 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
             email_otp_code=otp_digits,
             analytics_session_id=str(pending.get("analytics_session_id") or ""),
             marketing_id=str(pending.get("marketing_id") or ""),
+            cookie_header=str(pending.get("cookie_header") or ""),
         )
         if not _is_api_success(otp_res):
             await msg.reply_text(
@@ -1652,11 +1777,17 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
             )
             return
 
+        after_otp_meta = _extract_next_screen_meta(otp_res.get("body"))
         pending["otp_code"] = otp_digits
         pending["otp_status_code"] = otp_res.get("status_code")
-        next_sid = _extract_auth_session_id(otp_res.get("body"))
-        if next_sid:
-            pending["in_auth_session_id"] = next_sid
+        if after_otp_meta.get("in_auth_session_id"):
+            pending["in_auth_session_id"] = after_otp_meta["in_auth_session_id"]
+        if after_otp_meta.get("disclosure_version_uuid"):
+            pending["disclosure_version_uuid"] = after_otp_meta["disclosure_version_uuid"]
+        pending["next_screen_meta"] = after_otp_meta
+        if otp_res.get("cookie_header"):
+            pending["cookie_header"] = otp_res["cookie_header"]
+
         sess["pending_auth"] = pending
         persist_uber_user_session(user.id, sess)
         await _prompt_name_step(user.id, msg)
@@ -1664,7 +1795,7 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
 
     if flow_step == "awaiting_first_name":
         pending = dict(sess.get("pending_auth") or {})
-        pending["first_name"] = raw_text
+        pending["first_name"] = _sanitize_person_name(raw_text, fallback="User")
         sess["pending_auth"] = pending
         sess["flow_step"] = "awaiting_last_name"
         persist_uber_user_session(user.id, sess)
@@ -1677,7 +1808,7 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
     if flow_step == "awaiting_last_name":
         pending = dict(sess.get("pending_auth") or {})
         first_name = str(pending.get("first_name") or "").strip()
-        last_name = raw_text.strip()
+        last_name = _sanitize_person_name(raw_text, fallback="Member")
         await _finalize_account_and_extract_auth(user.id, first_name, last_name, msg)
         return
 
@@ -2380,6 +2511,22 @@ def _safe_json_or_text(resp: requests.Response) -> object:
         return resp.text
 
 
+def _merge_cookie_headers(existing_header: str, resp: requests.Response) -> str:
+    jar: dict[str, str] = {}
+    for part in (existing_header or "").split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            if k:
+                jar[k.strip()] = v.strip()
+    try:
+        for k, v in resp.cookies.get_dict().items():
+            if k:
+                jar[str(k)] = str(v)
+    except Exception:
+        pass
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
 def _post_with_retries(
     url: str,
     headers: dict,
@@ -2391,6 +2538,7 @@ def _post_with_retries(
 ) -> dict:
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     last_error = None
+    existing_cookies = headers.get("cookie", "")
 
     for attempt in range(retries + 1):
         try:
@@ -2405,6 +2553,7 @@ def _post_with_retries(
                 "ok": 200 <= resp.status_code < 300,
                 "status_code": resp.status_code,
                 "body": _safe_json_or_text(resp),
+                "cookie_header": _merge_cookie_headers(existing_cookies, resp),
                 "error": None,
             }
         except RequestException as exc:
@@ -2416,6 +2565,7 @@ def _post_with_retries(
         "ok": False,
         "status_code": 0,
         "body": None,
+        "cookie_header": existing_cookies,
         "error": last_error or "Unknown request error",
     }
 
@@ -2682,6 +2832,7 @@ def submit_email_form(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": res["cookie_header"],
         "error": res["error"],
     }
 
@@ -2691,6 +2842,7 @@ def verify_email_otp(
     email_otp_code: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2718,6 +2870,8 @@ def verify_email_otp(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
@@ -2760,6 +2914,7 @@ def verify_email_otp(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": res["cookie_header"],
         "error": res["error"],
     }
 
@@ -2770,6 +2925,11 @@ def submit_full_name(
     last_name: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
+    flow_type: str = "PROGRESSIVE_SIGN_UP",
+    screen_type: str = "FULL_NAME_PROGRESSIVE",
+    event_type: str = "TypeInputNewUserFullName",
+    field_types: list[str] | None = None,
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2797,12 +2957,36 @@ def submit_full_name(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+    if cookie_header:
+        headers["cookie"] = cookie_header
+
+    clean_first = _sanitize_person_name(first_name, fallback="User")
+    clean_last = _sanitize_person_name(last_name, fallback="Member")
+
+    if field_types and "FULL_NAME" in field_types and "FIRST_NAME" not in field_types:
+        field_answers = [
+            {
+                "fieldType": "FULL_NAME",
+                "fullName": f"{clean_first} {clean_last}".strip(),
+            }
+        ]
+    else:
+        field_answers = [
+            {
+                "fieldType": "FIRST_NAME",
+                "firstName": str(clean_first),
+            },
+            {
+                "fieldType": "LAST_NAME",
+                "lastName": str(clean_last),
+            },
+        ]
 
     payload = {
         "formContainerAnswer": {
             "inAuthSessionID": in_auth_session_id,
             "formAnswer": {
-                "flowType": "PROGRESSIVE_SIGN_UP",
+                "flowType": str(flow_type or "PROGRESSIVE_SIGN_UP"),
                 "standardFlow": True,
                 "accountManagementFlow": False,
                 "daffFlow": False,
@@ -2821,18 +3005,9 @@ def submit_full_name(
                 "authDomain": "auth.uber.com",
                 "screenAnswers": [
                     {
-                        "screenType": "FULL_NAME_PROGRESSIVE",
-                        "eventType": "TypeInputNewUserFullName",
-                        "fieldAnswers": [
-                            {
-                                "fieldType": "FIRST_NAME",
-                                "firstName": first_name,
-                            },
-                            {
-                                "fieldType": "LAST_NAME",
-                                "lastName": last_name,
-                            },
-                        ],
+                        "screenType": str(screen_type or "FULL_NAME_PROGRESSIVE"),
+                        "eventType": str(event_type or "TypeInputNewUserFullName"),
+                        "fieldAnswers": field_answers,
                     }
                 ],
             },
@@ -2843,6 +3018,7 @@ def submit_full_name(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": res["cookie_header"],
         "error": res["error"],
     }
 
@@ -2854,6 +3030,8 @@ def submit_legal_confirmation(
     is_accepted: bool = True,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
+    flow_type: str = "SIGN_UP",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2881,12 +3059,35 @@ def submit_legal_confirmation(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+    if cookie_header:
+        headers["cookie"] = cookie_header
+
+    field_answers = [
+        {
+            "fieldType": "LEGAL_CONFIRMATION",
+            "legalConfirmation": bool(legal_confirmation),
+        }
+    ]
+    if disclosure_version_uuid:
+        field_answers.append(
+            {
+                "fieldType": "LEGAL_CONFIRMATIONS",
+                "legalConfirmations": {
+                    "legalConfirmations": [
+                        {
+                            "disclosureVersionUUID": str(disclosure_version_uuid),
+                            "isAccepted": bool(is_accepted),
+                        }
+                    ]
+                },
+            }
+        )
 
     payload = {
         "formContainerAnswer": {
             "inAuthSessionID": in_auth_session_id,
             "formAnswer": {
-                "flowType": "SIGN_UP",
+                "flowType": str(flow_type or "SIGN_UP"),
                 "standardFlow": True,
                 "accountManagementFlow": False,
                 "daffFlow": False,
@@ -2907,23 +3108,7 @@ def submit_legal_confirmation(
                     {
                         "screenType": "LEGAL",
                         "eventType": "TypeSignupPhoneLegal",
-                        "fieldAnswers": [
-                            {
-                                "fieldType": "LEGAL_CONFIRMATION",
-                                "legalConfirmation": legal_confirmation,
-                            },
-                            {
-                                "fieldType": "LEGAL_CONFIRMATIONS",
-                                "legalConfirmations": {
-                                    "legalConfirmations": [
-                                        {
-                                            "disclosureVersionUUID": disclosure_version_uuid,
-                                            "isAccepted": is_accepted,
-                                        }
-                                    ]
-                                },
-                            },
-                        ],
+                        "fieldAnswers": field_answers,
                     }
                 ],
             },
@@ -2934,6 +3119,7 @@ def submit_legal_confirmation(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": res["cookie_header"],
         "error": res["error"],
     }
 
@@ -2943,6 +3129,8 @@ def verify_web_session(
     web_session_token: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
+    flow_type: str = "SIGN_UP",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2970,12 +3158,14 @@ def verify_web_session(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
             "inAuthSessionID": in_auth_session_id,
             "formAnswer": {
-                "flowType": "SIGN_UP",
+                "flowType": str(flow_type or "SIGN_UP"),
                 "standardFlow": True,
                 "accountManagementFlow": False,
                 "daffFlow": False,
@@ -2999,7 +3189,7 @@ def verify_web_session(
                         "fieldAnswers": [
                             {
                                 "fieldType": "WEB_SESSION_TOKEN",
-                                "webSessionToken": web_session_token,
+                                "webSessionToken": str(web_session_token),
                             }
                         ],
                     }
@@ -3012,6 +3202,7 @@ def verify_web_session(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": res["cookie_header"],
         "error": res["error"],
     }
 
@@ -3601,8 +3792,8 @@ def get_wallet_home(
             meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
             expanded = card.get("expandedCardItem") if isinstance(card.get("expandedCardItem"), dict) else {}
             primary_action = expanded.get("primaryAction") if isinstance(expanded.get("primaryAction"), dict) else {}
-            action_data = primary_action.get("actionData") if isinstance(primary_action.get("actionData"), dict) else {}
-            open_details = action_data.get("openAccountDetails") if isinstance(open_details.get("openAccountDetails"), dict) else {}
+            action_data = primary_action.get("actionData") if isinstance(action_data := primary_action.get("actionData"), dict) else {}
+            open_details = action_data.get("openAccountDetails") if isinstance(action_data.get("openAccountDetails"), dict) else {}
             descriptor = open_details.get("accountDescriptor") if isinstance(open_details.get("accountDescriptor"), dict) else {}
 
             card_product = descriptor.get("productId") or meta.get("productId")
@@ -4117,6 +4308,7 @@ def handle_web_app_payload(
                 email_otp_code=payload.get("email_otp_code", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "submit_name":
             return submit_full_name(
@@ -4125,6 +4317,7 @@ def handle_web_app_payload(
                 last_name=payload.get("last_name", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "submit_legal":
             return submit_legal_confirmation(
@@ -4132,6 +4325,7 @@ def handle_web_app_payload(
                 disclosure_version_uuid=payload.get("disclosure_version_uuid", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "verify_web_session":
             return verify_web_session(
@@ -4139,6 +4333,7 @@ def handle_web_app_payload(
                 web_session_token=payload.get("web_session_token", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "check_2fa":
             return check_2fa_eligibility(
@@ -4168,550 +4363,4 @@ def handle_web_app_payload(
         return {"ok": False, "error": "Unknown create_account action"}
 
     if section == "get_ride":
-        uid_val = payload.get("user_id")
-        ride_state = handle_ride_state_input(
-            state=payload.get("state", {}),
-            step=payload.get("step", ""),
-            value=payload.get("value", ""),
-            cookie_header=cookie_header,
-            city_id=str(payload.get("city_id", "949")),
-            user_id=int(uid_val) if str(uid_val).isdigit() else None,
-        )
-        return {"ok": True, "ride_state": ride_state}
-
-    return {"ok": False, "error": "Unknown section"}
-
-
-# =====================================================================
-# 3. GBX UBER PRO MINI WEB HTML & BOT <-> MINI WEB SYNC API
-# =====================================================================
-
-GBX_MINI_WEB_HTML = """<!DOCTYPE html>
-<html lang="en" data-theme="dark">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GBX Uber Pro</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800&display=swap"
-    rel="stylesheet"
-  />
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    :root[data-theme="dark"] {
-      --bg: #070b17;
-      --bg-grad: radial-gradient(circle at 12% 0%, rgba(59, 130, 246, 0.18), transparent 45%),
-                 radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.12), transparent 40%),
-                 #070b17;
-      --card: rgba(16, 24, 48, 0.88);
-      --card-2: rgba(24, 35, 68, 0.92);
-      --text: #f5f8ff;
-      --muted: #98a8cc;
-      --border: rgba(148, 163, 184, 0.18);
-      --accent: #3b82f6;
-      --accent-glow: rgba(59, 130, 246, 0.28);
-      --success: #10b981;
-      --danger: #ef4444;
-    }
-    :root[data-theme="light"] {
-      --bg: #eef3fb;
-      --bg-grad: radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.12), transparent 45%),
-                 radial-gradient(circle at 88% 8%, rgba(21, 128, 61, 0.10), transparent 40%),
-                 #eef3fb;
-      --card: rgba(255, 255, 255, 0.92);
-      --card-2: rgba(241, 245, 252, 0.96);
-      --text: #0b1324;
-      --muted: #4b5d7a;
-      --border: rgba(15, 23, 42, 0.12);
-      --accent: #2563eb;
-      --accent-glow: rgba(37, 99, 235, 0.18);
-      --success: #15803d;
-      --danger: #dc2626;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 0 0 88px 0;
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      background: var(--bg-grad);
-      background-color: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
-    }
-    .mono { font-family: 'JetBrains Mono', monospace; }
-    .topbar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 12px 14px;
-      background: var(--card);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      border-bottom: 1px solid var(--border);
-    }
-    .brand {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-weight: 800;
-      font-size: 16.5px;
-      letter-spacing: 0.4px;
-      background: linear-gradient(90deg, var(--accent), var(--success));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      white-space: nowrap;
-    }
-    .top-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-    .pill {
-      padding: 5px 10px;
-      border-radius: 999px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      font-weight: 700;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-      color: var(--text);
-      max-width: 135px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .btn {
-      border: none;
-      border-radius: 10px;
-      padding: 8px 12px;
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      font-size: 12px;
-      font-weight: 700;
-      color: #fff;
-      cursor: pointer;
-    }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-blue { background: linear-gradient(135deg, #3b82f6, #2563eb); }
-    .btn-green { background: linear-gradient(135deg, #10b981, #059669); }
-    .btn-red { background: linear-gradient(135deg, #ef4444, #dc2626); }
-    .btn-ghost { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
-    .container { padding: 14px; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 16px;
-      margin-bottom: 12px;
-    }
-    .title {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-size: 15.5px;
-      font-weight: 800;
-      margin: 0 0 10px 0;
-    }
-    .muted { color: var(--muted); font-size: 13px; line-height: 1.55; }
-    .acc-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 12px;
-      border-radius: 12px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-      margin-top: 10px;
-    }
-    .subtabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 12px;
-      padding: 4px;
-      border-radius: 14px;
-      background: var(--card);
-      border: 1px solid var(--border);
-    }
-    .subtab-btn {
-      flex: 1;
-      padding: 9px;
-      border-radius: 10px;
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-weight: 700;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    .subtab-btn.active { background: var(--accent); color: #fff; }
-    .modal-backdrop {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(2, 6, 17, 0.72);
-      z-index: 40;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-    }
-    .modal-backdrop.open { display: flex; }
-    .bottom-nav {
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      z-index: 30;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      padding: 10px 12px;
-      background: var(--card);
-      border-top: 1px solid var(--border);
-    }
-    .nav-btn {
-      padding: 11px 8px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: var(--muted);
-      font-weight: 800;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    .nav-btn.active { background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; }
-    .hidden { display: none; }
-    input {
-      width: 100%;
-      padding: 11px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: var(--text);
-      margin-top: 6px;
-      margin-bottom: 10px;
-    }
-    .wallet-box {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 12px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-    }
-    .kv-row { padding: 4px 0; border-bottom: 1px dashed var(--border); }
-    .kv-row:last-child { border-bottom: none; }
-  </style>
-</head>
-<body>
-  <div class="topbar">
-    <div class="brand">GBX Uber Pro</div>
-    <div class="top-controls">
-      <span id="topAccountBadge" class="pill">No Account</span>
-      <button id="themeToggleBtn" class="btn btn-ghost" onclick="toggleTheme()">Day / Night</button>
-      <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>Profile</button>
-    </div>
-  </div>
-  <div class="container">
-    <section id="tab-uber">
-      <div class="card">
-        <div class="title">Uber Ride Workspace</div>
-        <div class="muted">Active Account: <strong id="uberActiveAccountText" class="mono">No Account</strong></div>
-        <input id="pickupInput" type="text" placeholder="Pickup location" />
-        <input id="dropInput" type="text" placeholder="Drop location" />
-        <button class="btn btn-green" onclick="saveRideDraft()">Sync Ride State with Bot</button>
-        <div id="rideActionResult" class="muted" style="margin-top: 10px;"></div>
-      </div>
-    </section>
-    <section id="tab-ride" class="hidden">
-      <div class="subtabs">
-        <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">This Account</button>
-        <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">All Account</button>
-      </div>
-      <div id="rideListBox" class="card"><div class="title">Ride Status</div><div class="muted">Loading ride records...</div></div>
-    </section>
-    <section id="tab-account" class="hidden">
-      <div class="card"><div class="title">Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
-      <div class="card"><div class="title">Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
-    </section>
-  </div>
-  <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
-    <div class="card" style="width: 100%; max-width: 420px;" onclick="event.stopPropagation()">
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <div class="title" style="margin: 0;">Uber Account Profile</div>
-        <button class="btn btn-red" onclick="closeUberProfile()">Close</button>
-      </div>
-      <div id="uberProfileBody" class="muted" style="margin-top: 12px;"></div>
-    </div>
-  </div>
-  <nav class="bottom-nav">
-    <button id="nav-uber" class="nav-btn active" onclick="switchTab('uber')">Uber</button>
-    <button id="nav-ride" class="nav-btn" onclick="switchTab('ride')">My Ride</button>
-    <button id="nav-account" class="nav-btn" onclick="switchTab('account')">Account</button>
-  </nav>
-  <script>
-    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    if (tg) { tg.ready(); tg.expand(); }
-    let APP_STATE = { telegram_user: {}, active_accounts: [], selected_account: null, ride_history: [], mini_web_theme: "dark" };
-    let currentRideSubtab = "this";
-    function applyTheme(theme) {
-      const t = theme === "light" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", t);
-      APP_STATE.mini_web_theme = t;
-    }
-    async function toggleTheme() {
-      const nextTheme = APP_STATE.mini_web_theme === "dark" ? "light" : "dark";
-      applyTheme(nextTheme);
-      await apiCall("/api/miniweb/theme", { theme: nextTheme });
-    }
-    function getInitData() { return tg && tg.initData ? tg.initData : ""; }
-    async function apiCall(path, body = {}) {
-      const payload = Object.assign({}, body, { init_data: getInitData() });
-      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      return await res.json();
-    }
-    function switchTab(tabName) {
-      ["uber", "ride", "account"].forEach((t) => {
-        document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabName);
-        document.getElementById("nav-" + t).classList.toggle("active", t === tabName);
-      });
-      renderAll();
-    }
-    function switchRideSubtab(sub) {
-      currentRideSubtab = sub;
-      document.getElementById("subtab-this").classList.toggle("active", sub === "this");
-      document.getElementById("subtab-all").classList.toggle("active", sub === "all");
-      renderRides();
-    }
-    function openUberProfile() {
-      const acc = APP_STATE.selected_account;
-      if (!acc) return;
-      const fullName = ((acc.first_name || "") + " " + (acc.last_name || "")).trim() || acc.account_name || "Uber User";
-      const balance = acc.wallet_balance || "N/A";
-      document.getElementById("uberProfileBody").innerHTML = `
-        <div class="kv-row"><strong>Name:</strong> ${fullName}</div>
-        <div class="kv-row"><strong>Email:</strong> ${acc.email || "-"}</div>
-        <div class="kv-row"><strong>Account ID:</strong> <span class="mono">${acc.account_id || "-"}</span></div>
-        <div class="wallet-box"><div><strong>Wallet</strong></div><div style="margin-top: 6px;">Balance: <strong class="mono">${balance}</strong></div></div>
-      `;
-      document.getElementById("uberProfileModal").classList.add("open");
-    }
-    function closeUberProfile() { document.getElementById("uberProfileModal").classList.remove("open"); }
-    function renderHeader() {
-      const acc = APP_STATE.selected_account;
-      const badge = document.getElementById("topAccountBadge");
-      const profileBtn = document.getElementById("uberProfileBtn");
-      const activeText = document.getElementById("uberActiveAccountText");
-      if (acc) {
-        const label = acc.account_name || acc.email || acc.account_id;
-        badge.textContent = label; activeText.textContent = label; profileBtn.disabled = false;
-      } else {
-        badge.textContent = "No Account"; activeText.textContent = "No Account"; profileBtn.disabled = true;
-      }
-    }
-    function renderAccountTab() {
-      const u = APP_STATE.telegram_user || {};
-      document.getElementById("tgProfileBox").innerHTML = `
-        <div class="kv-row"><strong>User ID:</strong> <span class="mono">${u.id || "-"}</span></div>
-        <div class="kv-row"><strong>Username:</strong> ${u.username ? "@" + u.username : "-"}</div>
-        <div class="kv-row"><strong>First Name:</strong> ${u.first_name || "-"}</div>
-        <div class="kv-row"><strong>Last Name:</strong> ${u.last_name || "-"}</div>
-        <div class="kv-row"><strong>Language:</strong> ${u.language_code || "-"}</div>
-      `;
-      const list = APP_STATE.active_accounts || [];
-      const box = document.getElementById("yourAccountsBox");
-      if (!list.length) { box.innerHTML = "<div class='muted'>No Account</div>"; return; }
-      const selId = APP_STATE.selected_account ? APP_STATE.selected_account.account_id : null;
-      box.innerHTML = list.map((acc) => {
-        const isCurrent = acc.account_id === selId;
-        const name = acc.account_name || acc.email || acc.account_id;
-        return `<div class="acc-item"><div><div><strong>${name}</strong></div><div class="muted">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "Active" : "Switch"}</button></div>`;
-      }).join("");
-    }
-    function renderRides() {
-      const box = document.getElementById("rideListBox");
-      const allRides = APP_STATE.ride_history || [];
-      const selAcc = APP_STATE.selected_account;
-      if (currentRideSubtab === "this") {
-        if (!selAcc) { box.innerHTML = "<div class='title'>This Account</div><div class='muted'>No Account connected.</div>"; return; }
-        const filtered = allRides.filter((r) => r.account_id === selAcc.account_id);
-        box.innerHTML = `<div class="title">This Account (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div><div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div><div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div><div class="muted">Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No ride activity for this connected account yet.</div>");
-      } else {
-        box.innerHTML = `<div class="title">All Account Rides</div>` + (allRides.length ? allRides.map((r) => `<div class="acc-item"><div><div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div><div class="muted">Account: <span class="mono">${r.account_id || "-"}</span> | Email: ${r.email || "-"}</div><div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div><div class="muted">Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
-      }
-    }
-    function renderAll() { applyTheme(APP_STATE.mini_web_theme); renderHeader(); renderAccountTab(); renderRides(); }
-    async function selectAccount(accountId) {
-      const data = await apiCall("/api/miniweb/switch-account", { account_id: accountId });
-      if (data && data.ok && data.state) { APP_STATE = data.state; renderAll(); }
-    }
-    async function saveRideDraft() {
-      const pickup = document.getElementById("pickupInput").value.trim();
-      const drop = document.getElementById("dropInput").value.trim();
-      const data = await apiCall("/api/miniweb/ride-sync", { pickup, drop });
-      const out = document.getElementById("rideActionResult");
-      if (data && data.ok) { if (data.state) APP_STATE = data.state; renderAll(); out.textContent = "Synced with Bot & Firebase (uber/)."; }
-      else { out.textContent = (data && data.error) || "Unable to sync ride state."; }
-    }
-    async function loadBootstrap() {
-      const params = new URLSearchParams(window.location.search);
-      const qAcc = params.get("account_id") || "";
-      const qTab = params.get("tab") || "uber";
-      const data = await apiCall("/api/miniweb/bootstrap", { account_id: qAcc });
-      if (data && data.ok && data.state) { APP_STATE = data.state; }
-      else if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) { APP_STATE.telegram_user = tg.initDataUnsafe.user; }
-      renderAll();
-      if (["uber", "ride", "account"].includes(qTab)) { switchTab(qTab); }
-    }
-    loadBootstrap();
-  </script>
-</body>
-</html>
-"""
-
-
-def _verify_telegram_webapp_init_data(init_data: str, bot_token: str) -> dict | None:
-    if not init_data or not bot_token:
-        return None
-    try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
-        received_hash = pairs.pop("hash", None)
-        if not received_hash:
-            return None
-        data_check_string = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs.keys()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-        computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(computed_hash, received_hash):
-            return None
-        user_raw = pairs.get("user")
-        return json.loads(user_raw) if user_raw else {}
-    except Exception:
-        return None
-
-
-def build_mini_web_snapshot(user_id: int, tg_user_override: dict | None = None) -> dict:
-    sess = get_user_session(int(user_id))
-    selected = get_selected_account(int(user_id))
-    tg_info = tg_user_override or {
-        "id": int(user_id),
-        "first_name": (sess.get("saved_name") or {}).get("first_name", ""),
-        "last_name": (sess.get("saved_name") or {}).get("last_name", ""),
-    }
-    return {
-        "telegram_user": tg_info,
-        "active_accounts": list(sess.get("active_accounts") or []),
-        "selected_account": selected,
-        "ride_history": list(sess.get("ride_history") or []),
-        "mini_web_theme": sess.get("mini_web_theme") or "dark",
-    }
-
-
-def start_mini_web_server(bot_token: str, host: str = "0.0.0.0", port: int = 8080):
-    class MiniWebHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            return
-
-        def _send_json(self, payload: dict, status_code: int = 200):
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _send_html(self, html_str: str, status_code: int = 200):
-            raw = html_str.encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _resolve_user(self, body: dict) -> tuple[int | None, dict | None]:
-            init_data = str(body.get("init_data") or "")
-            verified_user = _verify_telegram_webapp_init_data(init_data, bot_token)
-            if isinstance(verified_user, dict) and verified_user.get("id"):
-                return int(verified_user["id"]), verified_user
-            fallback_uid = body.get("user_id")
-            if str(fallback_uid or "").isdigit():
-                return int(fallback_uid), None
-            return None, None
-
-        def do_GET(self):
-            clean_path = self.path.split("?", 1)[0]
-            if clean_path in {"/", "/gbx-uber-pro", "/get-ride", "/u-wallet", "/create-account"}:
-                self._send_html(GBX_MINI_WEB_HTML)
-                return
-            self._send_json({"ok": False, "error": "Not found"}, 404)
-
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            except ValueError:
-                self._send_json({"ok": False, "error": "Invalid JSON"}, 400)
-                return
-
-            uid, tg_user = self._resolve_user(body)
-            if uid is None:
-                self._send_json({"ok": False, "error": "Unauthorized or missing user context"}, 401)
-                return
-
-            sess = get_user_session(uid)
-            clean_path = self.path.split("?", 1)[0]
-
-            if clean_path == "/api/miniweb/bootstrap":
-                req_acc = str(body.get("account_id") or "").strip()
-                if req_acc:
-                    switch_active_account(uid, req_acc)
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            if clean_path == "/api/miniweb/switch-account":
-                target_acc = str(body.get("account_id") or "").strip()
-                switch_active_account(uid, target_acc)
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            if clean_path == "/api/miniweb/theme":
-                theme = "light" if str(body.get("theme")).lower() == "light" else "dark"
-                sess["mini_web_theme"] = theme
-                persist_uber_user_session(uid, sess)
-                self._send_json({"ok": True, "theme": theme})
-                return
-
-            if clean_path == "/api/miniweb/ride-sync":
-                r_state = dict(sess.get("ride_state") or {})
-                if body.get("pickup"):
-                    r_state["pickup_location"] = str(body["pickup"]).strip()
-                if body.get("drop"):
-                    r_state["drop_location"] = str(body["drop"]).strip()
-                handle_ride_state_input(
-                    state=r_state,
-                    step="pickup",
-                    value=str(r_state.get("pickup_location") or ""),
-                    user_id=uid,
-                )
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            self._send_json({"ok": False, "error": "Unknown endpoint"}, 404)
-
-    server = ThreadingHTTPServer((host, port), MiniWebHandler)
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
-    return server
-
-
-if __name__ == "__main__":
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if bot_token:
-        web_port = int(os.getenv("PORT", os.getenv("MINI_WEB_PORT", "8080")) or "8080")
-        start_mini_web_server(bot_token=bot_token, host="0.0.0.0", port=web_port)
-        tg_app = create_telegram_bot_application(bot_token)
-        tg_app.run_polling(allowed_updates=Update.ALL_TYPES)
-    else:
-        pw = UberPlaywrightSession(headless=False, spoof_device=True)
-        try:
-            pw.start()
-            res = fetch_wallet_balance_via_new_page(pw, account_id=None, fresh_context=True)
-            print(res.get("account_id"), res.get("title"), res.get("balance"), res.get("error"))
-        finally:
-            pw.close()
+        uid_val = payload.get("
