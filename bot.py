@@ -4241,8 +4241,229 @@ def handle_web_app_payload(
 
 
 # =====================================================================
-# 3. GBX UBER PRO MINI WEB HTML & BOT <-> MINI WEB SYNC API
+# 3. GBX UBER PRO MINI WEB HTML, PASSKEY HTML & BOT <-> MINI WEB SYNC API
 # =====================================================================
+
+PASSKEY_WEB_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🔐 GBX Uber Pro — Passkey Verification</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: #070b17;
+      color: #f5f8ff;
+    }
+    .wrap {
+      max-width: 640px;
+      margin: 0 auto;
+      background: #101830;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    h2 { margin: 0 0 8px 0; font-size: 20px; font-weight: 800; }
+    p { margin: 0 0 14px 0; color: #98a8cc; font-size: 13.5px; line-height: 1.5; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    button {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: none;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 13px;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #registerBtn { background: #2563eb; }
+    #loginBtn { background: #059669; }
+    h3 { margin: 12px 0 8px 0; font-size: 14px; font-weight: 700; }
+    pre {
+      margin: 0;
+      background: #182344;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      padding: 12px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>🔐 Passkey (WebAuthn) Verification</h2>
+    <p>Register or verify a device passkey to complete account setup and sync with GBX Uber Pro.</p>
+
+    <div class="actions">
+      <button id="registerBtn">✨ 1. Register Passkey</button>
+      <button id="loginBtn" disabled>🔑 2. Verify Passkey</button>
+    </div>
+
+    <h3>📋 Log / Payload</h3>
+    <pre id="log">Ready...</pre>
+  </div>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const tgUser = tg?.initDataUnsafe?.user || {};
+    const userEmail = urlParams.get("email") || (tgUser.id ? `user_${tgUser.id}@telegram.local` : "user@telegram.local");
+    const userDisplayName = urlParams.get("name") || tgUser.first_name || "Telegram User";
+    const autoClose = urlParams.get("autoclose") !== "0";
+
+    const userKey = encodeURIComponent(userEmail.trim().toLowerCase());
+    const STORAGE_KEY = `webauthn_cred_${userKey}`;
+
+    const logEl = document.getElementById("log");
+    const registerBtn = document.getElementById("registerBtn");
+    const loginBtn = document.getElementById("loginBtn");
+
+    let storedCredentialId = null;
+
+    const log = (title, data) => {
+      logEl.textContent = `${title}\n\n` + JSON.stringify(data, null, 2);
+    };
+
+    const randomBytes = (len) => {
+      const arr = new Uint8Array(len);
+      crypto.getRandomValues(arr);
+      return arr;
+    };
+
+    const toBase64Url = (buf) =>
+      btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\\+/g, "-")
+        .replace(/\\//g, "_")
+        .replace(/=+$/, "");
+
+    const savedRawId = localStorage.getItem(STORAGE_KEY);
+    if (savedRawId) {
+      storedCredentialId = savedRawId;
+      loginBtn.disabled = false;
+    }
+
+    const sendResultToBotAndClose = (payload) => {
+      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) {
+        tg.sendData(JSON.stringify(payload));
+        if (autoClose) {
+          setTimeout(() => {
+            tg.close();
+          }, 600);
+        }
+      }
+    };
+
+    registerBtn.addEventListener("click", async () => {
+      try {
+        const challenge = randomBytes(32);
+        const userId = randomBytes(16);
+
+        const publicKey = {
+          challenge,
+          rp: { name: document.title || "GBX Uber Pro", id: window.location.hostname },
+          user: {
+            id: userId,
+            name: userEmail,
+            displayName: userDisplayName
+          },
+          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+          authenticatorSelection: {
+            userVerification: "preferred"
+          },
+          timeout: 60000
+        };
+
+        const credential = await navigator.credentials.create({ publicKey });
+        const rawIdB64 = toBase64Url(credential.rawId);
+        storedCredentialId = rawIdB64;
+        localStorage.setItem(STORAGE_KEY, rawIdB64);
+        loginBtn.disabled = false;
+
+        const payload = {
+          action: "passkey_registered",
+          user_key: userKey,
+          email: userEmail,
+          name: userDisplayName,
+          id: credential.id,
+          type: credential.type,
+          clientDataJSON_b64url: toBase64Url(credential.response.clientDataJSON),
+          attestationObject_b64url: toBase64Url(credential.response.attestationObject)
+        };
+
+        log("✅ Passkey Registration Success", payload);
+        sendResultToBotAndClose(payload);
+      } catch (err) {
+        log("❌ Passkey Registration Failed", { error: err.message });
+      }
+    });
+
+    loginBtn.addEventListener("click", async () => {
+      try {
+        if (!storedCredentialId) return;
+
+        const challenge = randomBytes(32);
+        const rawIdBytes = Uint8Array.from(
+          atob(storedCredentialId.replace(/-/g, "+").replace(/_/g, "/")),
+          (c) => c.charCodeAt(0)
+        );
+
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            challenge,
+            rpId: window.location.hostname,
+            allowCredentials: [
+              {
+                id: rawIdBytes,
+                type: "public-key"
+              }
+            ],
+            userVerification: "preferred",
+            timeout: 60000
+          }
+        });
+
+        const payload = {
+          action: "passkey_verified",
+          user_key: userKey,
+          email: userEmail,
+          name: userDisplayName,
+          id: assertion.id,
+          type: assertion.type,
+          clientDataJSON_b64url: toBase64Url(assertion.response.clientDataJSON),
+          authenticatorData_b64url: toBase64Url(assertion.response.authenticatorData),
+          signature_b64url: toBase64Url(assertion.response.signature)
+        };
+
+        log("✅ Passkey Verification Success", payload);
+        sendResultToBotAndClose(payload);
+      } catch (err) {
+        log("❌ Passkey Verification Failed", { error: err.message });
+      }
+    });
+  </script>
+</body>
+</html>
+"""
 
 GBX_MINI_WEB_HTML = """<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -4649,3 +4870,172 @@ GBX_MINI_WEB_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>
+"""
+
+
+def _verify_telegram_webapp_init_data(init_data: str, bot_token: str) -> dict | None:
+    if not init_data or not bot_token:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", None)
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs.keys()))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed_hash, received_hash):
+            return None
+        user_raw = pairs.get("user")
+        return json.loads(user_raw) if user_raw else {}
+    except Exception:
+        return None
+
+
+def build_mini_web_snapshot(user_id: int, tg_user_override: dict | None = None) -> dict:
+    sess = get_user_session(int(user_id))
+    selected = get_selected_account(int(user_id))
+    tg_info = tg_user_override or {
+        "id": int(user_id),
+        "first_name": (sess.get("saved_name") or {}).get("first_name", ""),
+        "last_name": (sess.get("saved_name") or {}).get("last_name", ""),
+    }
+    return {
+        "telegram_user": tg_info,
+        "active_accounts": list(sess.get("active_accounts") or []),
+        "selected_account": selected,
+        "ride_history": list(sess.get("ride_history") or []),
+        "mini_web_theme": sess.get("mini_web_theme") or "dark",
+    }
+
+
+def start_mini_web_server(bot_token: str, host: str = "0.0.0.0", port: int = 8080):
+    class MiniWebHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, payload: dict, status_code: int = 200):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, html_str: str, status_code: int = 200):
+            raw = html_str.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _resolve_user(self, body: dict) -> tuple[int | None, dict | None]:
+            init_data = str(body.get("init_data") or "")
+            verified_user = _verify_telegram_webapp_init_data(init_data, bot_token)
+            if isinstance(verified_user, dict) and verified_user.get("id"):
+                return int(verified_user["id"]), verified_user
+            fallback_uid = body.get("user_id")
+            if str(fallback_uid or "").isdigit():
+                return int(fallback_uid), None
+            return None, None
+
+        def do_GET(self):
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path in {"/", "/gbx-uber-pro", "/get-ride", "/u-wallet", "/create-account"}:
+                if os.path.exists("index.html"):
+                    try:
+                        with open("index.html", "r", encoding="utf-8") as f:
+                            self._send_html(f.read())
+                            return
+                    except Exception:
+                        pass
+                self._send_html(GBX_MINI_WEB_HTML)
+                return
+            if clean_path in {"/passkey", "/passkey.html"}:
+                if os.path.exists("passkey.html"):
+                    try:
+                        with open("passkey.html", "r", encoding="utf-8") as f:
+                            self._send_html(f.read())
+                            return
+                    except Exception:
+                        pass
+                self._send_html(PASSKEY_WEB_HTML)
+                return
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except ValueError:
+                self._send_json({"ok": False, "error": "Invalid JSON"}, 400)
+                return
+
+            uid, tg_user = self._resolve_user(body)
+            if uid is None:
+                self._send_json({"ok": False, "error": "Unauthorized or missing user context"}, 401)
+                return
+
+            sess = get_user_session(uid)
+            clean_path = self.path.split("?", 1)[0]
+
+            if clean_path == "/api/miniweb/bootstrap":
+                req_acc = str(body.get("account_id") or "").strip()
+                if req_acc:
+                    switch_active_account(uid, req_acc)
+                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
+                return
+
+            if clean_path == "/api/miniweb/switch-account":
+                target_acc = str(body.get("account_id") or "").strip()
+                switch_active_account(uid, target_acc)
+                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
+                return
+
+            if clean_path == "/api/miniweb/theme":
+                theme = "light" if str(body.get("theme")).lower() == "light" else "dark"
+                sess["mini_web_theme"] = theme
+                persist_uber_user_session(uid, sess)
+                self._send_json({"ok": True, "theme": theme})
+                return
+
+            if clean_path == "/api/miniweb/ride-sync":
+                r_state = dict(sess.get("ride_state") or {})
+                if body.get("pickup"):
+                    r_state["pickup_location"] = str(body["pickup"]).strip()
+                if body.get("drop"):
+                    r_state["drop_location"] = str(body["drop"]).strip()
+                handle_ride_state_input(
+                    state=r_state,
+                    step="pickup",
+                    value=str(r_state.get("pickup_location") or ""),
+                    user_id=uid,
+                )
+                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
+                return
+
+            self._send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+
+    server = ThreadingHTTPServer((host, port), MiniWebHandler)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    return server
+
+
+if __name__ == "__main__":
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if bot_token:
+        web_port = int(os.getenv("PORT", os.getenv("MINI_WEB_PORT", "8080")) or "8080")
+        start_mini_web_server(bot_token=bot_token, host="0.0.0.0", port=web_port)
+        tg_app = create_telegram_bot_application(bot_token)
+        tg_app.run_polling(allowed_updates=Update.ALL_TYPES)
+    else:
+        pw = UberPlaywrightSession(headless=False, spoof_device=True)
+        try:
+            pw.start()
+            res = fetch_wallet_balance_via_new_page(pw, account_id=None, fresh_context=True)
+            print(res.get("account_id"), res.get("title"), res.get("balance"), res.get("error"))
+        finally:
+            pw.close()
