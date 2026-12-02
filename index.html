@@ -4,37 +4,56 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GBX Uber Pro</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800&display=swap"
+    rel="stylesheet"
+  />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root[data-theme="dark"] {
-      --bg: #0b1020;
-      --card: #131b33;
-      --card-2: #1a2444;
-      --text: #f3f6ff;
-      --muted: #9aa7c7;
-      --border: #26335c;
+      --bg: #070b17;
+      --bg-grad: radial-gradient(circle at 12% 0%, rgba(59, 130, 246, 0.18), transparent 45%),
+                 radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.12), transparent 40%),
+                 #070b17;
+      --card: rgba(16, 24, 48, 0.88);
+      --card-2: rgba(24, 35, 68, 0.92);
+      --text: #f5f8ff;
+      --muted: #98a8cc;
+      --border: rgba(148, 163, 184, 0.18);
       --accent: #3b82f6;
-      --success: #16a34a;
-      --danger: #dc2626;
+      --accent-glow: rgba(59, 130, 246, 0.28);
+      --success: #10b981;
+      --danger: #ef4444;
     }
     :root[data-theme="light"] {
-      --bg: #f4f7fc;
-      --card: #ffffff;
-      --card-2: #eef3fb;
-      --text: #0f172a;
-      --muted: #475569;
-      --border: #dbe3f0;
+      --bg: #eef3fb;
+      --bg-grad: radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.12), transparent 45%),
+                 radial-gradient(circle at 88% 8%, rgba(21, 128, 61, 0.10), transparent 40%),
+                 #eef3fb;
+      --card: rgba(255, 255, 255, 0.92);
+      --card-2: rgba(241, 245, 252, 0.96);
+      --text: #0b1324;
+      --muted: #4b5d7a;
+      --border: rgba(15, 23, 42, 0.12);
       --accent: #2563eb;
+      --accent-glow: rgba(37, 99, 235, 0.18);
       --success: #15803d;
-      --danger: #b91c1c;
+      --danger: #dc2626;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 0 0 82px 0;
-      font-family: Inter, system-ui, -apple-system, sans-serif;
-      background: var(--bg);
+      padding: 0 0 88px 0;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: var(--bg-grad);
+      background-color: var(--bg);
       color: var(--text);
+      min-height: 100vh;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', monospace;
     }
     .topbar {
       position: sticky;
@@ -46,9 +65,20 @@
       gap: 8px;
       padding: 12px 14px;
       background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
     }
-    .brand { font-weight: 800; font-size: 16px; letter-spacing: 0.2px; }
+    .brand {
+      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
+      font-weight: 800;
+      font-size: 16.5px;
+      letter-spacing: 0.4px;
+      background: linear-gradient(90deg, var(--accent), var(--success));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      white-space: nowrap;
+    }
     .top-controls {
       display: flex;
       align-items: center;
@@ -57,34 +87,46 @@
       justify-content: flex-end;
     }
     .pill {
-      padding: 5px 9px;
+      padding: 5px 10px;
       border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      font-weight: 700;
       background: var(--card-2);
       border: 1px solid var(--border);
       color: var(--text);
-      max-width: 140px;
+      max-width: 135px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
     .btn {
       border: none;
-      border-radius: 8px;
-      padding: 7px 10px;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-family: 'Plus Jakarta Sans', sans-serif;
       font-size: 12px;
       font-weight: 700;
       color: #fff;
       cursor: pointer;
+      transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
     }
+    .btn:active { transform: scale(0.97); }
     .btn:disabled {
       opacity: 0.45;
       cursor: not-allowed;
+      transform: none;
     }
-    .btn-blue { background: var(--accent); }
-    .btn-green { background: var(--success); }
-    .btn-red { background: var(--danger); }
+    .btn-blue {
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
+      box-shadow: 0 4px 14px var(--accent-glow);
+    }
+    .btn-green {
+      background: linear-gradient(135deg, #10b981, #059669);
+    }
+    .btn-red {
+      background: linear-gradient(135deg, #ef4444, #dc2626);
+    }
     .btn-ghost {
       background: var(--card-2);
       color: var(--text);
@@ -93,46 +135,70 @@
     .container { padding: 14px; }
     .card {
       background: var(--card);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px;
+      border-radius: 16px;
+      padding: 16px;
       margin-bottom: 12px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
     }
-    .title { font-size: 15px; font-weight: 700; margin: 0 0 8px 0; }
-    .muted { color: var(--muted); font-size: 13px; line-height: 1.45; }
+    .title {
+      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
+      font-size: 15.5px;
+      font-weight: 800;
+      letter-spacing: 0.2px;
+      margin: 0 0 10px 0;
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.55;
+    }
     .acc-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 10px;
-      border-radius: 10px;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 12px;
       background: var(--card-2);
       border: 1px solid var(--border);
-      margin-top: 8px;
+      margin-top: 10px;
     }
-    .subtabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .subtabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 4px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
     .subtab-btn {
       flex: 1;
       padding: 9px;
       border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--text);
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: 'Plus Jakarta Sans', sans-serif;
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
+      transition: all 0.15s ease;
     }
     .subtab-btn.active {
       background: var(--accent);
       color: #fff;
-      border-color: var(--accent);
+      box-shadow: 0 4px 12px var(--accent-glow);
     }
     .modal-backdrop {
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(2, 6, 17, 0.72);
+      backdrop-filter: blur(6px);
       z-index: 40;
       align-items: center;
       justify-content: center;
@@ -147,44 +213,62 @@
       z-index: 30;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      padding: 8px 10px;
+      gap: 8px;
+      padding: 10px 12px;
       background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-top: 1px solid var(--border);
     }
     .nav-btn {
-      padding: 10px 6px;
-      border-radius: 10px;
+      padding: 11px 8px;
+      border-radius: 12px;
       border: 1px solid var(--border);
       background: var(--card-2);
-      color: var(--text);
-      font-weight: 700;
+      color: var(--muted);
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-weight: 800;
       font-size: 13px;
+      letter-spacing: 0.2px;
       cursor: pointer;
+      transition: all 0.15s ease;
     }
     .nav-btn.active {
-      background: var(--accent);
+      background: linear-gradient(135deg, #3b82f6, #2563eb);
       color: #fff;
-      border-color: var(--accent);
+      border-color: transparent;
+      box-shadow: 0 4px 14px var(--accent-glow);
     }
     .hidden { display: none; }
     input {
       width: 100%;
-      padding: 9px 10px;
-      border-radius: 8px;
+      padding: 11px 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--card-2);
       color: var(--text);
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 13.5px;
       margin-top: 6px;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
+      outline: none;
+    }
+    input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-glow);
     }
     .wallet-box {
-      margin-top: 10px;
-      padding: 10px;
-      border-radius: 10px;
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
       background: var(--card-2);
       border: 1px solid var(--border);
     }
+    .kv-row {
+      padding: 4px 0;
+      border-bottom: 1px dashed var(--border);
+    }
+    .kv-row:last-child { border-bottom: none; }
   </style>
 </head>
 <body>
@@ -202,11 +286,11 @@
     <section id="tab-uber">
       <div class="card">
         <div class="title">Uber Ride Workspace</div>
-        <div class="muted">Active Account: <strong id="uberActiveAccountText">No Account</strong></div>
+        <div class="muted">Active Account: <strong id="uberActiveAccountText" class="mono">No Account</strong></div>
         <input id="pickupInput" type="text" placeholder="Pickup location" />
         <input id="dropInput" type="text" placeholder="Drop location" />
         <button class="btn btn-green" onclick="saveRideDraft()">Sync Ride State with Bot</button>
-        <div id="rideActionResult" class="muted" style="margin-top: 8px;"></div>
+        <div id="rideActionResult" class="muted" style="margin-top: 10px;"></div>
       </div>
     </section>
 
@@ -242,7 +326,7 @@
         <div class="title" style="margin: 0;">Uber Account Profile</div>
         <button class="btn btn-red" onclick="closeUberProfile()">Close</button>
       </div>
-      <div id="uberProfileBody" class="muted" style="margin-top: 10px;"></div>
+      <div id="uberProfileBody" class="muted" style="margin-top: 12px;"></div>
     </div>
   </div>
 
@@ -315,12 +399,12 @@
       const fullName = ((acc.first_name || "") + " " + (acc.last_name || "")).trim() || acc.account_name || "Uber User";
       const balance = acc.wallet_balance || "₹0.00";
       document.getElementById("uberProfileBody").innerHTML = `
-        <div><strong>Name:</strong> ${fullName}</div>
-        <div style="margin-top: 6px;"><strong>Email:</strong> ${acc.email || "-"}</div>
-        <div style="margin-top: 6px;"><strong>Account ID:</strong> ${acc.account_id || "-"}</div>
+        <div class="kv-row"><strong>Name:</strong> ${fullName}</div>
+        <div class="kv-row"><strong>Email:</strong> ${acc.email || "-"}</div>
+        <div class="kv-row"><strong>Account ID:</strong> <span class="mono">${acc.account_id || "-"}</span></div>
         <div class="wallet-box">
           <div><strong>Wallet</strong></div>
-          <div style="margin-top: 4px;">Balance: <strong>${balance}</strong></div>
+          <div style="margin-top: 6px;">Balance: <strong class="mono">${balance}</strong></div>
         </div>
       `;
       document.getElementById("uberProfileModal").classList.add("open");
@@ -351,11 +435,11 @@
     function renderAccountTab() {
       const u = APP_STATE.telegram_user || {};
       document.getElementById("tgProfileBox").innerHTML = `
-        <div><strong>User ID:</strong> ${u.id || "-"}</div>
-        <div><strong>Username:</strong> ${u.username ? "@" + u.username : "-"}</div>
-        <div><strong>First Name:</strong> ${u.first_name || "-"}</div>
-        <div><strong>Last Name:</strong> ${u.last_name || "-"}</div>
-        <div><strong>Language:</strong> ${u.language_code || "-"}</div>
+        <div class="kv-row"><strong>User ID:</strong> <span class="mono">${u.id || "-"}</span></div>
+        <div class="kv-row"><strong>Username:</strong> ${u.username ? "@" + u.username : "-"}</div>
+        <div class="kv-row"><strong>First Name:</strong> ${u.first_name || "-"}</div>
+        <div class="kv-row"><strong>Last Name:</strong> ${u.last_name || "-"}</div>
+        <div class="kv-row"><strong>Language:</strong> ${u.language_code || "-"}</div>
       `;
 
       const list = APP_STATE.active_accounts || [];
@@ -405,7 +489,7 @@
                     (r) => `
                   <div class="acc-item">
                     <div>
-                      <div><strong>Ride:</strong> ${r.ride_id || "-"}</div>
+                      <div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div>
                       <div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div>
                       <div class="muted">Status: ${r.status || "Pending"}</div>
                     </div>
@@ -426,8 +510,8 @@
                     (r) => `
                   <div class="acc-item">
                     <div>
-                      <div><strong>Ride:</strong> ${r.ride_id || "-"}</div>
-                      <div class="muted">Account: ${r.account_id || "-"} | Email: ${r.email || "-"}</div>
+                      <div><strong>Ride:</strong> <span class="mono">${r.ride_id || "-"}</span></div>
+                      <div class="muted">Account: <span class="mono">${r.account_id || "-"}</span> | Email: ${r.email || "-"}</div>
                       <div class="muted">Pickup: ${r.pickup || "-"} → Drop: ${r.drop || "-"}</div>
                       <div class="muted">Status: ${r.status || "Pending"}</div>
                     </div>
