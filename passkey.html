@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🔐 GBX Uber Pro — Passkey Verification</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background: #070b17;
+      color: #f5f8ff;
+    }
+    .wrap {
+      max-width: 640px;
+      margin: 0 auto;
+      background: #101830;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    h2 { margin: 0 0 8px 0; font-size: 20px; font-weight: 800; }
+    p { margin: 0 0 14px 0; color: #98a8cc; font-size: 13.5px; line-height: 1.5; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    button {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: none;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 13px;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #registerBtn { background: #2563eb; }
+    #loginBtn { background: #059669; }
+    h3 { margin: 12px 0 8px 0; font-size: 14px; font-weight: 700; }
+    pre {
+      margin: 0;
+      background: #182344;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      padding: 12px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>🔐 Passkey (WebAuthn) Verification</h2>
+    <p>Register or verify a device passkey to complete account setup and sync with GBX Uber Pro.</p>
+
+    <div class="actions">
+      <button id="registerBtn">✨ 1. Register Passkey</button>
+      <button id="loginBtn" disabled>🔑 2. Verify Passkey</button>
+    </div>
+
+    <h3>📋 Log / Payload</h3>
+    <pre id="log">Ready...</pre>
+  </div>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const tgUser = tg?.initDataUnsafe?.user || {};
+    const userEmail = urlParams.get("email") || (tgUser.id ? `user_${tgUser.id}@telegram.local` : "user@telegram.local");
+    const userDisplayName = urlParams.get("name") || tgUser.first_name || "Telegram User";
+    const autoClose = urlParams.get("autoclose") !== "0";
+
+    const userKey = encodeURIComponent(userEmail.trim().toLowerCase());
+    const STORAGE_KEY = `webauthn_cred_${userKey}`;
+
+    const logEl = document.getElementById("log");
+    const registerBtn = document.getElementById("registerBtn");
+    const loginBtn = document.getElementById("loginBtn");
+
+    let storedCredentialId = null;
+
+    const log = (title, data) => {
+      logEl.textContent = `${title}\n\n` + JSON.stringify(data, null, 2);
+    };
+
+    const randomBytes = (len) => {
+      const arr = new Uint8Array(len);
+      crypto.getRandomValues(arr);
+      return arr;
+    };
+
+    const toBase64Url = (buf) =>
+      btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+
+    const savedRawId = localStorage.getItem(STORAGE_KEY);
+    if (savedRawId) {
+      storedCredentialId = savedRawId;
+      loginBtn.disabled = false;
+    }
+
+    const sendResultToBotAndClose = (payload) => {
+      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) {
+        tg.sendData(JSON.stringify(payload));
+        if (autoClose) {
+          setTimeout(() => {
+            tg.close();
+          }, 600);
+        }
+      }
+    };
+
+    registerBtn.addEventListener("click", async () => {
+      try {
+        const challenge = randomBytes(32);
+        const userId = randomBytes(16);
+
+        const publicKey = {
+          challenge,
+          rp: { name: document.title || "GBX Uber Pro", id: window.location.hostname },
+          user: {
+            id: userId,
+            name: userEmail,
+            displayName: userDisplayName
+          },
+          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+          authenticatorSelection: {
+            userVerification: "preferred"
+          },
+          timeout: 60000
+        };
+
+        const credential = await navigator.credentials.create({ publicKey });
+        const rawIdB64 = toBase64Url(credential.rawId);
+        storedCredentialId = rawIdB64;
+        localStorage.setItem(STORAGE_KEY, rawIdB64);
+        loginBtn.disabled = false;
+
+        const payload = {
+          action: "passkey_registered",
+          user_key: userKey,
+          email: userEmail,
+          name: userDisplayName,
+          id: credential.id,
+          type: credential.type,
+          clientDataJSON_b64url: toBase64Url(credential.response.clientDataJSON),
+          attestationObject_b64url: toBase64Url(credential.response.attestationObject)
+        };
+
+        log("✅ Passkey Registration Success", payload);
+        sendResultToBotAndClose(payload);
+      } catch (err) {
+        log("❌ Passkey Registration Failed", { error: err.message });
+      }
+    });
+
+    loginBtn.addEventListener("click", async () => {
+      try {
+        if (!storedCredentialId) return;
+
+        const challenge = randomBytes(32);
+        const rawIdBytes = Uint8Array.from(
+          atob(storedCredentialId.replace(/-/g, "+").replace(/_/g, "/")),
+          (c) => c.charCodeAt(0)
+        );
+
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            challenge,
+            rpId: window.location.hostname,
+            allowCredentials: [
+              {
+                id: rawIdBytes,
+                type: "public-key"
+              }
+            ],
+            userVerification: "preferred",
+            timeout: 60000
+          }
+        });
+
+        const payload = {
+          action: "passkey_verified",
+          user_key: userKey,
+          email: userEmail,
+          name: userDisplayName,
+          id: assertion.id,
+          type: assertion.type,
+          clientDataJSON_b64url: toBase64Url(assertion.response.clientDataJSON),
+          authenticatorData_b64url: toBase64Url(assertion.response.authenticatorData),
+          signature_b64url: toBase64Url(assertion.response.signature)
+        };
+
+        log("✅ Passkey Verification Success", payload);
+        sendResultToBotAndClose(payload);
+      } catch (err) {
+        log("❌ Passkey Verification Failed", { error: err.message });
+      }
+    });
+  </script>
+</body>
+</html>
