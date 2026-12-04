@@ -748,7 +748,7 @@ async def send_passkey_step(update: Update, email: str, name: str) -> None:
     if update.effective_message:
         await update.effective_message.reply_text(
             text=(
-                "🔐 <b>Passkey Verification Required</b>
+                "🔐 <b>Passkey Verification Required</b>\n\n"
 
 "
                 f"Email: <b>{email}</b>
