@@ -7,34 +7,42 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap"
     rel="stylesheet"
   />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root[data-theme="dark"] {
-      --bg: #070b17;
-      --card: #101830;
-      --card-2: #182344;
-      --text: #f5f8ff;
-      --muted: #98a8cc;
-      --border: rgba(148, 163, 184, 0.18);
-      --accent: #3b82f6;
+      --bg: #09090b;
+      --surface: #121215;
+      --surface-2: #1c1c21;
+      --surface-3: #27272e;
+      --text: #fafafa;
+      --muted: #a1a1aa;
+      --border: rgba(255, 255, 255, 0.1);
+      --accent: #ffffff;
+      --accent-text: #09090b;
+      --brand-blue: #276ef1;
       --success: #10b981;
       --danger: #ef4444;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     }
     :root[data-theme="light"] {
-      --bg: #eef3fb;
-      --card: #ffffff;
-      --card-2: #f1f5fc;
-      --text: #0b1324;
-      --muted: #4b5d7a;
-      --border: rgba(15, 23, 42, 0.12);
-      --accent: #2563eb;
-      --success: #15803d;
+      --bg: #f6f6f6;
+      --surface: #ffffff;
+      --surface-2: #f1f3f5;
+      --surface-3: #e5e7eb;
+      --text: #000000;
+      --muted: #545454;
+      --border: rgba(0, 0, 0, 0.1);
+      --accent: #000000;
+      --accent-text: #ffffff;
+      --brand-blue: #276ef1;
+      --success: #059669;
       --danger: #dc2626;
+      --shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
     }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
       margin: 0;
       padding: 0;
@@ -43,9 +51,10 @@
       height: 100dvh;
       overflow: hidden;
       overscroll-behavior: none;
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       background: var(--bg);
       color: var(--text);
+      -webkit-font-smoothing: antialiased;
     }
     .app-shell {
       display: flex;
@@ -60,264 +69,419 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      padding: 10px 12px;
-      background: var(--card);
+      gap: 8px;
+      padding: 12px 14px;
+      background: var(--surface);
       border-bottom: 1px solid var(--border);
+      position: relative;
+      z-index: 20;
+    }
+    .brand-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .car-trigger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      padding: 2px;
+      border-radius: 6px;
     }
     .brand {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
       font-weight: 800;
-      font-size: 14.5px;
-      letter-spacing: 0.2px;
+      font-size: 15px;
+      letter-spacing: -0.3px;
       color: var(--text);
       white-space: nowrap;
-      line-height: 1.2;
     }
     .top-controls {
       display: flex;
       align-items: center;
-      gap: 5px;
-      flex-wrap: nowrap;
-      justify-content: flex-end;
-      min-width: 0;
+      gap: 8px;
+      flex-shrink: 0;
     }
-    .pill {
-      padding: 5px 8px;
+    .account-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 10px;
       border-radius: 999px;
       font-family: 'JetBrains Mono', monospace;
-      font-size: 10.5px;
-      font-weight: 700;
-      background: var(--card-2);
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text);
-      max-width: 92px;
+      max-width: 124px;
+      cursor: pointer;
+    }
+    .account-pill-btn span.pill-label {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      line-height: 1.2;
     }
-    .btn {
+    .circle-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 4px;
-      border: none;
-      border-radius: 9px;
-      padding: 7px 9px;
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      font-size: 11.5px;
-      font-weight: 700;
-      color: #fff;
+      font-size: 15px;
       cursor: pointer;
-      white-space: nowrap;
-      line-height: 1.2;
+      flex-shrink: 0;
+      padding: 0;
     }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-blue { background: var(--accent); }
-    .btn-green { background: var(--success); }
-    .btn-red { background: var(--danger); }
-    .btn-ghost {
-      background: var(--card-2);
-      color: var(--text);
+    .circle-btn.profile-circle {
+      background: var(--accent);
+      color: var(--accent-text);
+      border: none;
+    }
+    .circle-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .switcher-popover {
+      display: none;
+      position: absolute;
+      top: 56px;
+      right: 14px;
+      width: 250px;
+      background: var(--surface);
       border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      box-shadow: var(--shadow);
+      z-index: 35;
+    }
+    .switcher-popover.open { display: block; }
+    .switcher-header {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      padding: 2px 6px 8px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 6px;
+    }
+    .switcher-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 8px 9px;
+      border-radius: 10px;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .switcher-item:hover, .switcher-item.active {
+      background: var(--surface-2);
+    }
+    .switcher-item-info { min-width: 0; flex: 1; }
+    .switcher-item-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .switcher-item-sub {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .container {
       flex: 1;
-      padding: 10px 12px;
+      padding: 14px;
       overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 12px;
     }
     .card {
-      background: var(--card);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 12px;
+      border-radius: 16px;
+      padding: 16px;
       width: 100%;
     }
     .title {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-size: 14px;
-      font-weight: 800;
-      line-height: 1.25;
-      margin: 0 0 8px 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+      line-height: 1.35;
+      margin: 0 0 12px 0;
     }
     .muted {
       color: var(--muted);
-      font-size: 12px;
-      line-height: 1.35;
+      font-size: 12.5px;
+      line-height: 1.45;
     }
     .kv-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 5px 0;
-      border-bottom: 1px dashed var(--border);
-      font-size: 12px;
-      line-height: 1.3;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      line-height: 1.4;
     }
     .kv-row:last-child { border-bottom: none; }
-    .kv-label { color: var(--muted); font-weight: 600; flex-shrink: 0; }
-    .kv-val { color: var(--text); font-weight: 700; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .kv-label { color: var(--muted); font-weight: 500; flex-shrink: 0; }
+    .kv-val {
+      color: var(--text);
+      font-weight: 600;
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .field-group {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    input {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.4;
+      outline: none;
+    }
+    input:focus {
+      border-color: var(--brand-blue);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: none;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      line-height: 1.2;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-text);
+      width: 100%;
+    }
+    .btn-blue { background: var(--brand-blue); color: #fff; }
+    .btn-green { background: var(--success); color: #fff; }
+    .btn-red { background: var(--danger); color: #fff; }
     .acc-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface-2);
       border: 1px solid var(--border);
-      margin-top: 6px;
+      margin-top: 8px;
     }
     .acc-meta { min-width: 0; flex: 1; }
-    .acc-name { font-weight: 700; font-size: 12.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .acc-sub { color: var(--muted); font-size: 11px; line-height: 1.25; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .acc-name {
+      font-weight: 600;
+      font-size: 13px;
+      line-height: 1.35;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .acc-sub {
+      color: var(--muted);
+      font-size: 11.5px;
+      line-height: 1.35;
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .subtabs {
       display: flex;
       gap: 6px;
-      padding: 3px;
+      padding: 4px;
       border-radius: 12px;
-      background: var(--card);
+      background: var(--surface);
       border: 1px solid var(--border);
     }
     .subtab-btn {
       flex: 1;
-      padding: 7px 8px;
+      padding: 8px 10px;
       border-radius: 9px;
       border: none;
       background: transparent;
       color: var(--muted);
-      font-weight: 700;
-      font-size: 12px;
-      line-height: 1.2;
+      font-family: inherit;
+      font-weight: 600;
+      font-size: 12.5px;
       cursor: pointer;
-      white-space: nowrap;
     }
-    .subtab-btn.active { background: var(--accent); color: #fff; }
+    .subtab-btn.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
     .modal-backdrop {
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(2, 6, 17, 0.72);
+      background: rgba(0, 0, 0, 0.72);
       z-index: 40;
       align-items: center;
       justify-content: center;
-      padding: 14px;
+      padding: 16px;
     }
     .modal-backdrop.open { display: flex; }
     .bottom-nav {
       flex-shrink: 0;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      padding: 8px 10px;
-      background: var(--card);
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--surface);
       border-top: 1px solid var(--border);
     }
     .nav-btn {
-      padding: 9px 6px;
-      border-radius: 10px;
+      padding: 10px 8px;
+      border-radius: 12px;
       border: 1px solid var(--border);
-      background: var(--card-2);
+      background: var(--surface-2);
       color: var(--muted);
-      font-weight: 800;
-      font-size: 12px;
-      line-height: 1.2;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .nav-btn.active { background: var(--accent); color: #fff; }
-    .hidden { display: none; }
-    input {
-      width: 100%;
-      padding: 9px 10px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: var(--text);
+      font-family: inherit;
+      font-weight: 600;
       font-size: 12.5px;
-      line-height: 1.3;
-      margin-top: 4px;
-      margin-bottom: 8px;
+      cursor: pointer;
     }
+    .nav-btn.active {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-color: var(--accent);
+    }
+    .hidden { display: none; }
     .wallet-box {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface-2);
       border: 1px solid var(--border);
-    }
-    .passkey-box {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-    }
-    .passkey-actions {
-      display: flex;
-      gap: 6px;
-      margin-top: 6px;
     }
   </style>
 </head>
 <body>
   <div class="app-shell">
     <div class="topbar">
-      <div class="brand">🚖 GBX Uber Pro</div>
+      <div class="brand-wrap">
+        <span id="carLongPressTrigger" class="car-trigger" title="Hold for Passkey">🚖</span>
+        <span class="brand">GBX Uber Pro</span>
+      </div>
       <div class="top-controls">
-        <span id="topAccountBadge" class="pill">No Account</span>
-        <button id="themeToggleBtn" class="btn btn-ghost" onclick="toggleTheme()">🌗</button>
-        <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>👤 Profile</button>
+        <button id="topAccountBadge" class="account-pill-btn" onclick="toggleAccountSwitcher(event)">
+          <span id="topAccountLabel" class="pill-label">No Account</span>
+          <span>▾</span>
+        </button>
+        <button id="themeToggleBtn" class="circle-btn" onclick="toggleTheme()" aria-label="Toggle Theme">🌗</button>
+        <button id="uberProfileBtn" class="circle-btn profile-circle" onclick="openUberProfile()" disabled aria-label="Profile">👤</button>
+      </div>
+
+      <div id="accountSwitcherPopover" class="switcher-popover" onclick="event.stopPropagation()">
+        <div class="switcher-header">Switch Account</div>
+        <div id="switcherListBody" class="muted">No saved accounts</div>
       </div>
     </div>
 
     <div class="container">
       <section id="tab-uber">
         <div class="card">
-          <div class="title">🚗 Uber Ride Workspace</div>
-          <div class="kv-row"><span class="kv-label">Active Account</span><span id="uberActiveAccountText" class="kv-val mono">No Account</span></div>
-          <input id="pickupInput" type="text" placeholder="📍 Pickup location" />
-          <input id="dropInput" type="text" placeholder="🏁 Drop location" />
-          <button class="btn btn-green" onclick="saveRideDraft()">🔄 Sync Ride State</button>
-          <div id="rideActionResult" class="muted" style="margin-top: 6px;"></div>
-
-          <div class="passkey-box">
-            <div class="title" style="margin-bottom: 4px;">🔐 Passkey (WebAuthn)</div>
-            <div class="passkey-actions">
-              <button id="pkRegisterBtn" class="btn btn-blue" onclick="registerPasskey()">✨ Register</button>
-              <button id="pkVerifyBtn" class="btn btn-green" onclick="verifyPasskey()" disabled>🔑 Verify</button>
-            </div>
-            <div id="pkStatusText" class="muted mono" style="margin-top: 6px;">Ready</div>
+          <div class="title">Ride Workspace</div>
+          <div class="kv-row">
+            <span class="kv-label">Active Account</span>
+            <span id="uberActiveAccountText" class="kv-val mono">No Account</span>
           </div>
+          <div class="field-group">
+            <input id="pickupInput" type="text" placeholder="📍 Pickup location" />
+            <input id="dropInput" type="text" placeholder="🏁 Drop location" />
+            <button class="btn btn-primary" onclick="saveRideDraft()">Sync Ride State</button>
+          </div>
+          <div id="rideActionResult" class="muted" style="margin-top: 8px;"></div>
         </div>
       </section>
 
       <section id="tab-ride" class="hidden">
         <div class="subtabs">
-          <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">🎯 This Account</button>
-          <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">📚 All Account</button>
+          <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">This Account</button>
+          <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">All Accounts</button>
         </div>
-        <div id="rideListBox" class="card"><div class="title">🛣️ Ride Status</div><div class="muted">Loading ride records...</div></div>
+        <div id="rideListBox" class="card">
+          <div class="title">Completed Rides</div>
+          <div class="muted">Loading completed rides...</div>
+        </div>
       </section>
 
       <section id="tab-account" class="hidden">
-        <div class="card"><div class="title">✈️ Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
-        <div class="card"><div class="title">🗂️ Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
+        <div class="card">
+          <div class="title">Telegram Profile</div>
+          <div id="tgProfileBox" class="muted">Loading Telegram profile...</div>
+        </div>
+        <div class="card">
+          <div class="title">Saved Accounts</div>
+          <div id="yourAccountsBox" class="muted">Loading saved accounts...</div>
+        </div>
       </section>
     </div>
 
-    <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
-      <div class="card" style="width: 100%; max-width: 400px;" onclick="event.stopPropagation()">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-          <div class="title" style="margin: 0;">👤 Uber Account Profile</div>
-          <button class="btn btn-red" onclick="closeUberProfile()">✖️ Close</button>
+    <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile()">
+      <div class="card" style="width: 100%; max-width: 380px;" onclick="event.stopPropagation()">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
+          <div class="title" style="margin: 0;">Uber Account Profile</div>
+          <button class="circle-btn" onclick="closeUberProfile()">✕</button>
         </div>
-        <div id="uberProfileBody" class="muted" style="margin-top: 8px;"></div>
+        <div id="uberProfileBody" class="muted"></div>
+      </div>
+    </div>
+
+    <div id="hiddenPasskeyModal" class="modal-backdrop" onclick="closePasskeyModal()">
+      <div class="card" style="width: 100%; max-width: 380px;" onclick="event.stopPropagation()">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
+          <div class="title" style="margin: 0;">🔐 Passkey (WebAuthn)</div>
+          <button class="circle-btn" onclick="closePasskeyModal()">✕</button>
+        </div>
+        <div class="muted" style="margin-bottom: 12px;">Device biometric / passkey verification for active account.</div>
+        <div style="display: flex; gap: 8px;">
+          <button id="pkRegisterBtn" class="btn btn-blue" style="flex: 1;" onclick="registerPasskey()">Register</button>
+          <button id="pkVerifyBtn" class="btn btn-green" style="flex: 1;" onclick="verifyPasskey()" disabled>Verify</button>
+        </div>
+        <div id="pkStatusText" class="muted mono" style="margin-top: 10px;">Ready</div>
       </div>
     </div>
 
@@ -334,6 +498,41 @@
     let APP_STATE = { telegram_user: {}, active_accounts: [], selected_account: null, ride_history: [], mini_web_theme: "dark" };
     let currentRideSubtab = "this";
     let storedPasskeyId = null;
+
+    // Long-press on 🚖 car emoji to open hidden Passkey modal
+    (function setupCarLongPress() {
+      const carEl = document.getElementById("carLongPressTrigger");
+      let pressTimer = null;
+      const startPress = (e) => {
+        if (e.type === "mousedown" && e.button !== 0) return;
+        clearTimeout(pressTimer);
+        pressTimer = setTimeout(() => {
+          syncStoredPasskeyState();
+          document.getElementById("hiddenPasskeyModal").classList.add("open");
+        }, 600);
+      };
+      const cancelPress = () => clearTimeout(pressTimer);
+      carEl.addEventListener("touchstart", startPress, { passive: true });
+      carEl.addEventListener("touchend", cancelPress);
+      carEl.addEventListener("touchmove", cancelPress);
+      carEl.addEventListener("mousedown", startPress);
+      carEl.addEventListener("mouseup", cancelPress);
+      carEl.addEventListener("mouseleave", cancelPress);
+    })();
+
+    function closePasskeyModal() {
+      document.getElementById("hiddenPasskeyModal").classList.remove("open");
+    }
+
+    document.addEventListener("click", () => {
+      document.getElementById("accountSwitcherPopover").classList.remove("open");
+    });
+
+    function toggleAccountSwitcher(e) {
+      e.stopPropagation();
+      const pop = document.getElementById("accountSwitcherPopover");
+      pop.classList.toggle("open");
+    }
 
     function getPasskeyStorageKey() {
       const acc = APP_STATE.selected_account;
@@ -486,22 +685,49 @@
         <div class="kv-row"><span class="kv-label">Name</span><span class="kv-val">${fullName}</span></div>
         <div class="kv-row"><span class="kv-label">Email</span><span class="kv-val">${acc.email || "-"}</span></div>
         <div class="kv-row"><span class="kv-label">Account ID</span><span class="kv-val mono">${acc.account_id || "-"}</span></div>
-        <div class="wallet-box"><div class="kv-row"><span class="kv-label">💳 Wallet</span><span class="kv-val mono">${balance}</span></div></div>
+        <div class="wallet-box"><div class="kv-row"><span class="kv-label">Wallet Balance</span><span class="kv-val mono">${balance}</span></div></div>
       `;
       document.getElementById("uberProfileModal").classList.add("open");
     }
     function closeUberProfile() { document.getElementById("uberProfileModal").classList.remove("open"); }
     function renderHeader() {
       const acc = APP_STATE.selected_account;
-      const badge = document.getElementById("topAccountBadge");
+      const badgeLabel = document.getElementById("topAccountLabel");
       const profileBtn = document.getElementById("uberProfileBtn");
       const activeText = document.getElementById("uberActiveAccountText");
       if (acc) {
-        const label = acc.account_name || acc.email || acc.account_id;
-        badge.textContent = label; activeText.textContent = label; profileBtn.disabled = false;
+        const label = acc.email || acc.account_name || acc.account_id;
+        badgeLabel.textContent = label;
+        activeText.textContent = label;
+        profileBtn.disabled = false;
       } else {
-        badge.textContent = "No Account"; activeText.textContent = "No Account"; profileBtn.disabled = true;
+        badgeLabel.textContent = "No Account";
+        activeText.textContent = "No Account";
+        profileBtn.disabled = true;
       }
+
+      const list = APP_STATE.active_accounts || [];
+      const switcherBody = document.getElementById("switcherListBody");
+      if (!list.length) {
+        switcherBody.innerHTML = "<div class='muted' style='padding: 6px;'>No saved accounts</div>";
+      } else {
+        const selId = acc ? acc.account_id : null;
+        switcherBody.innerHTML = list.map((item) => {
+          const isCurrent = item.account_id === selId;
+          const title = ((item.first_name || "") + " " + (item.last_name || "")).trim() || item.account_id;
+          return `<button class="switcher-item ${isCurrent ? "active" : ""}" onclick="selectAccountFromTop('${item.account_id}')">
+            <div class="switcher-item-info">
+              <div class="switcher-item-name">${title}</div>
+              <div class="switcher-item-sub">${item.email || item.account_id}</div>
+            </div>
+            <span>${isCurrent ? "✅" : "→"}</span>
+          </button>`;
+        }).join("");
+      }
+    }
+    async function selectAccountFromTop(accountId) {
+      document.getElementById("accountSwitcherPopover").classList.remove("open");
+      await selectAccount(accountId);
     }
     function renderAccountTab() {
       const u = APP_STATE.telegram_user || {};
@@ -516,23 +742,26 @@
       const box = document.getElementById("yourAccountsBox");
       if (!list.length) { box.innerHTML = "<div class='muted'>No Account</div>"; return; }
       const selId = APP_STATE.selected_account ? APP_STATE.selected_account.account_id : null;
-      box.innerHTML = list.slice(0, 2).map((acc) => {
+      box.innerHTML = list.slice(0, 3).map((acc) => {
         const isCurrent = acc.account_id === selId;
         const name = acc.account_name || acc.email || acc.account_id;
-        return `<div class="acc-item"><div class="acc-meta"><div class="acc-name">${name}</div><div class="acc-sub">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "✅ Active" : "🔁 Switch"}</button></div>`;
+        return `<div class="acc-item"><div class="acc-meta"><div class="acc-name">${name}</div><div class="acc-sub">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "Active" : "Switch"}</button></div>`;
       }).join("");
     }
     function renderRides() {
       const box = document.getElementById("rideListBox");
-      const allRides = APP_STATE.ride_history || [];
+      // Only show real completed rides fetched from Uber
+      const completedRides = (APP_STATE.ride_history || []).filter(
+        (r) => r && (r.completed === true || String(r.status || "").toLowerCase() === "completed")
+      );
       const selAcc = APP_STATE.selected_account;
       if (currentRideSubtab === "this") {
-        if (!selAcc) { box.innerHTML = "<div class='title'>🎯 This Account</div><div class='muted'>No Account connected.</div>"; return; }
-        const filtered = allRides.filter((r) => r.account_id === selAcc.account_id).slice(0, 3);
-        box.innerHTML = `<div class="title">🎯 This Account (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No ride activity for this connected account yet.</div>");
+        if (!selAcc) { box.innerHTML = "<div class='title'>This Account</div><div class='muted'>No Account connected.</div>"; return; }
+        const filtered = completedRides.filter((r) => r.account_id === selAcc.account_id).slice(0, 3);
+        box.innerHTML = `<div class="title">Completed Rides (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">Status: ${r.status || "Completed"}</div></div></div>`).join("") : "<div class='muted'>No completed rides for this account yet.</div>");
       } else {
-        const items = allRides.slice(0, 3);
-        box.innerHTML = `<div class="title">📚 All Account Rides</div>` + (items.length ? items.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">👤 ${r.account_id || "-"} | ✉️ ${r.email || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
+        const items = completedRides.slice(0, 3);
+        box.innerHTML = `<div class="title">All Completed Rides</div>` + (items.length ? items.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">👤 ${r.account_id || "-"} | ✉️ ${r.email || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">Status: ${r.status || "Completed"}</div></div></div>`).join("") : "<div class='muted'>No completed rides across accounts yet.</div>");
       }
     }
     function renderAll() {
@@ -551,8 +780,13 @@
       const drop = document.getElementById("dropInput").value.trim();
       const data = await apiCall("/api/miniweb/ride-sync", { pickup, drop });
       const out = document.getElementById("rideActionResult");
-      if (data && data.ok) { if (data.state) APP_STATE = data.state; renderAll(); out.textContent = "✅ Synced with Bot & Firebase (uber/)."; }
-      else { out.textContent = (data && data.error) || "⚠️ Unable to sync ride state."; }
+      if (data && data.ok) {
+        if (data.state) APP_STATE = data.state;
+        renderAll();
+        out.textContent = "✅ Draft coordinates synced (will count in My Ride once completed on Uber).";
+      } else {
+        out.textContent = (data && data.error) || "⚠️ Unable to sync ride state.";
+      }
     }
     async function loadBootstrap() {
       const params = new URLSearchParams(window.location.search);
