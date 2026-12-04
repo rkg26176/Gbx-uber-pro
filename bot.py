@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -47,6 +48,10 @@ FIREBASE_DB_URL = os.getenv(
 
 PROJECT_NAME = os.getenv("PROJECT_NAME", "uber").strip() or "uber"
 PASSKEY_WEB_URL = os.getenv("PASSKEY_WEB_URL", "").strip()
+PASSKEY_RP_ID = os.getenv("PASSKEY_RP_ID", "").strip() or None
+TASK_TTL_SEC = 120
+PASSKEY_HANDOFF_SESSIONS: dict[str, dict] = {}
+_HANDOFF_LOCK = threading.Lock()
 
 FIREBASE_SERVICE_ACCOUNT_JSON = os.getenv(
     "FIREBASE_SERVICE_ACCOUNT_JSON",
@@ -335,6 +340,141 @@ def persist_uber_record(category: str, key: str, record: dict) -> dict:
 
 
 # =====================================================================
+# 0B. PASSKEY HANDOFF TASK MANAGEMENT & WORKER POLLING
+# =====================================================================
+
+def _refresh_handoff_task_status(task_id: str) -> dict | None:
+    with _HANDOFF_LOCK:
+        task = PASSKEY_HANDOFF_SESSIONS.get(task_id)
+        if not task:
+            return None
+        if task["status"] == "pending" and (time.time() - task["created_at"]) > TASK_TTL_SEC:
+            task["status"] = "expired"
+        return dict(task)
+
+
+def create_passkey_handoff_task(
+    origin_base: str = "",
+    user_id: int | None = None,
+    email: str = "",
+    name: str = "",
+) -> dict:
+    now = time.time()
+    with _HANDOFF_LOCK:
+        expired_ids = [
+            tid for tid, s in PASSKEY_HANDOFF_SESSIONS.items()
+            if s["status"] == "pending" and (now - s["created_at"]) > TASK_TTL_SEC
+        ]
+        for tid in expired_ids:
+            PASSKEY_HANDOFF_SESSIONS[tid]["status"] = "expired"
+
+        task_id = secrets.token_urlsafe(16)
+        challenge_b64 = secrets.token_urlsafe(32)
+        clean_origin = (origin_base or os.getenv("MINI_WEB_BASE_URL", "http://localhost:8000")).strip().rstrip("/")
+        PASSKEY_HANDOFF_SESSIONS[task_id] = {
+            "status": "pending",
+            "created_at": now,
+            "challenge": challenge_b64,
+            "user_id": user_id,
+            "email": email,
+            "name": name,
+            "data": None,
+        }
+    q_email = quote(email or "")
+    q_name = quote(name or "")
+    return {
+        "task_id": task_id,
+        "challenge": challenge_b64,
+        "mini_web_url": f"{clean_origin}/verify/{task_id}?email={q_email}&name={q_name}&autoclose=1",
+        "expires_in": TASK_TTL_SEC,
+    }
+
+
+def complete_passkey_handoff_task(payload_dict: dict, incoming_cookies: str | None = None) -> tuple[int, dict]:
+    task_id = str(payload_dict.get("task_id") or "").strip()
+    if not task_id:
+        return 404, {"ok": False, "detail": "Invalid task_id"}
+
+    with _HANDOFF_LOCK:
+        task = PASSKEY_HANDOFF_SESSIONS.get(task_id)
+        if not task:
+            return 404, {"ok": False, "detail": "Invalid task_id"}
+        if task["status"] == "pending" and (time.time() - task["created_at"]) > TASK_TTL_SEC:
+            task["status"] = "expired"
+        if task["status"] == "expired":
+            return 410, {"ok": False, "detail": "Task expired"}
+
+        verified = bool(payload_dict.get("verified"))
+        if not verified:
+            task["status"] = "failed"
+            task["data"] = {
+                "error": payload_dict.get("error") or "User cancelled or passkey failed",
+                "incoming_cookies": incoming_cookies,
+            }
+            return 200, {"ok": False, "status": "failed"}
+
+        task["status"] = "verified"
+        task["data"] = {
+            "credential_id": payload_dict.get("credential_id") or payload_dict.get("id"),
+            "client_data_json": payload_dict.get("client_data_json"),
+            "attestation_object": payload_dict.get("attestation_object"),
+            "authenticator_data": payload_dict.get("authenticator_data"),
+            "signature": payload_dict.get("signature"),
+            "extra_cookies": payload_dict.get("extra_cookies"),
+            "incoming_cookies": incoming_cookies,
+            "note": payload_dict.get("note"),
+        }
+        uid = task.get("user_id")
+        if uid is not None:
+            persist_uber_record("passkeys", str(uid), {"task_id": task_id, **task["data"]})
+        return 200, {"ok": True, "status": "verified"}
+
+
+def get_passkey_handoff_task_status(task_id: str) -> tuple[int, dict]:
+    task = _refresh_handoff_task_status(str(task_id or "").strip())
+    if not task:
+        return 404, {"ok": False, "detail": "Invalid task_id"}
+    return 200, {
+        "task_id": task_id,
+        "status": task["status"],
+        "data": task["data"],
+    }
+
+
+def wait_for_passkey_handoff(
+    base_url: str = "http://localhost:8000",
+    timeout_sec: int = 120,
+    poll_interval: float = 2.0,
+) -> dict:
+    clean_base = str(base_url or "http://localhost:8000").rstrip("/")
+    create_resp = requests.post(f"{clean_base}/create-task", timeout=10)
+    create_resp.raise_for_status()
+    created = create_resp.json()
+    task_id = created["task_id"]
+    mini_web_url = created["mini_web_url"]
+    print(f"User ko yeh link bhejein: {mini_web_url}")
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            status_resp = requests.get(f"{clean_base}/task-status/{task_id}", timeout=10)
+            status_resp.raise_for_status()
+            res = status_resp.json()
+        except requests.RequestException:
+            time.sleep(poll_interval)
+            continue
+
+        state = res.get("status")
+        if state == "verified":
+            return res.get("data") or {}
+        if state in ("failed", "expired"):
+            raise RuntimeError(f"Passkey handoff {state}: {res.get('data')}")
+        time.sleep(poll_interval)
+
+    raise TimeoutError("Passkey verification time out ho gaya.")
+
+
+# =====================================================================
 # 1. CHANNEL CONFIG, ACCESS LOCKS, ADMIN, MAINTENANCE & BUTTON COLORS
 # =====================================================================
 
@@ -542,7 +682,24 @@ def _extract_web_session_token(body: object) -> str | None:
     return None
 
 
-def build_passkey_url(email: str, name: str, base_passkey_url: str | None = None) -> str:
+def _merge_cookie_headers(*cookie_headers: str) -> str:
+    jar: dict[str, str] = {}
+    for hdr in cookie_headers:
+        if not hdr:
+            continue
+        for part in str(hdr).split(";"):
+            item = part.strip()
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip():
+                    jar[k.strip()] = v.strip()
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
+def build_passkey_url(email: str, name: str, base_passkey_url: str | None = None, task_id: str | None = None) -> str:
+    if task_id:
+        clean_base = os.getenv("MINI_WEB_BASE_URL", "https://example.com").strip().rstrip("/")
+        return f"{clean_base}/verify/{quote(task_id)}?email={quote(email)}&name={quote(name)}&autoclose=1"
     raw_url = (base_passkey_url or PASSKEY_WEB_URL).strip()
     if not raw_url:
         clean_base = os.getenv("MINI_WEB_BASE_URL", "https://example.com").strip().rstrip("/")
@@ -552,7 +709,22 @@ def build_passkey_url(email: str, name: str, base_passkey_url: str | None = None
 
 
 async def send_passkey_step(update: Update, email: str, name: str) -> None:
-    webapp_url = build_passkey_url(email=email, name=name)
+    uid = update.effective_user.id if update.effective_user else None
+    task_info = create_passkey_handoff_task(
+        origin_base=os.getenv("MINI_WEB_BASE_URL", ""),
+        user_id=uid,
+        email=email,
+        name=name,
+    )
+    if uid is not None:
+        sess = get_user_session(uid)
+        pending = dict(sess.get("pending_auth") or {})
+        pending["passkey_task_id"] = task_info["task_id"]
+        sess["pending_auth"] = pending
+        sess["flow_step"] = "awaiting_passkey"
+        persist_uber_user_session(uid, sess)
+
+    webapp_url = task_info["mini_web_url"]
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
             [
@@ -572,7 +744,7 @@ async def send_passkey_step(update: Update, email: str, name: str) -> None:
                 "🔐 <b>Passkey Verification Required</b>\n\n"
                 f"Email: <b>{email}</b>\n"
                 f"Name: <b>{name}</b>\n\n"
-                "Tap the button below to register or verify your Passkey in Mini Web:"
+                "Tap the button below to approve Passkey in Mini Web:"
             ),
             parse_mode="HTML",
             reply_markup=keyboard,
@@ -1110,6 +1282,7 @@ async def _start_dot_otp_step(
     )
 
     real_auth_sid = _extract_auth_session_id(email_res.get("body"))
+    captured_cookies = str(email_res.get("cookie_header") or "").strip()
     sess["saved_email"] = base_email
     sess["used_dot_emails"] = used_dots
     sess["flow_step"] = "awaiting_otp"
@@ -1117,6 +1290,7 @@ async def _start_dot_otp_step(
         "base_email": base_email,
         "dot_email": dot_email,
         "in_auth_session_id": real_auth_sid or "",
+        "cookie_header": captured_cookies,
         "email_response": email_res.get("body"),
         "email_status_code": email_res.get("status_code"),
     }
@@ -1189,6 +1363,7 @@ async def _finalize_account_and_extract_auth(
     marketing_id = str(pending.get("marketing_id") or "")
     disclosure_uuid = str(pending.get("disclosure_version_uuid") or "")
     web_session_token = str(pending.get("web_session_token") or "")
+    cookie_str = str(pending.get("cookie_header") or "").strip()
 
     name_res = submit_full_name(
         in_auth_session_id=in_auth_sid,
@@ -1196,26 +1371,33 @@ async def _finalize_account_and_extract_auth(
         last_name=last_name.strip(),
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
     )
+    cookie_str = _merge_cookie_headers(cookie_str, str(name_res.get("cookie_header") or ""))
+
     legal_res = submit_legal_confirmation(
         in_auth_session_id=in_auth_sid,
         disclosure_version_uuid=disclosure_uuid,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
     )
+    cookie_str = _merge_cookie_headers(cookie_str, str(legal_res.get("cookie_header") or ""))
+
     real_web_token = _extract_web_session_token(legal_res.get("body")) or web_session_token
     web_sess_res = verify_web_session(
         in_auth_session_id=in_auth_sid,
         web_session_token=real_web_token,
         analytics_session_id=analytics_sid,
         marketing_id=marketing_id,
+        cookie_header=cookie_str,
     )
+    cookie_str = _merge_cookie_headers(cookie_str, str(web_sess_res.get("cookie_header") or ""))
 
     name_ok = int(name_res.get("status_code") or 0) in range(200, 300) and not name_res.get("error")
     legal_ok = int(legal_res.get("status_code") or 0) in range(200, 300) and not legal_res.get("error")
     web_ok = int(web_sess_res.get("status_code") or 0) in range(200, 300) and not web_sess_res.get("error")
     final_web_token = _extract_web_session_token(web_sess_res.get("body")) or real_web_token
-    cookie_str = str(pending.get("cookie_header") or "").strip()
 
     wallet_info = get_wallet_home(cookie_header=cookie_str) if cookie_str else {}
     wallet_bal = wallet_info.get("balance")
@@ -1261,7 +1443,7 @@ async def _finalize_account_and_extract_auth(
         "web_session_token": final_web_token,
         "cookie_header": cookie_str,
         "wallet_balance": wallet_bal,
-        "passkey": pending.get("passkey"),
+        "passkey": pending.get("passkey") or sess.get("passkey_data"),
         "created_at": datetime.datetime.utcnow().isoformat() + "Z",
         "step_status": {
             "otp": pending.get("otp_status_code"),
@@ -1316,9 +1498,13 @@ async def handle_passkey_webapp_data(update: Update, context: ContextTypes.DEFAU
 
     action = payload.get("action")
     if action in ("passkey_registered", "passkey_verified"):
-        cred_id = str(payload.get("id") or "")
+        cred_id = str(payload.get("id") or payload.get("credential_id") or "")
         sess = get_user_session(user.id)
         sess["passkey_data"] = payload
+        pending = dict(sess.get("pending_auth") or {})
+        pending["passkey"] = payload
+        sess["pending_auth"] = pending
+
         accounts = list(sess.get("active_accounts") or [])
         sel_id = sess.get("selected_account_id")
         for acc in accounts:
@@ -1330,6 +1516,16 @@ async def handle_passkey_webapp_data(update: Update, context: ContextTypes.DEFAU
         sess["active_accounts"] = accounts
         persist_uber_user_session(user.id, sess)
         persist_uber_record("passkeys", str(user.id), payload)
+
+        if sess.get("flow_step") == "awaiting_passkey" and pending.get("first_name") and pending.get("last_name"):
+            await _finalize_account_and_extract_auth(
+                user.id,
+                str(pending["first_name"]),
+                str(pending["last_name"]),
+                msg,
+                update=update,
+            )
+            return
 
         await msg.reply_text(
             text=(
@@ -1523,13 +1719,16 @@ async def handle_callback_router(update: Update, context: ContextTypes.DEFAULT_T
         await query.answer()
         saved_name = sess.get("saved_name") or {}
         if saved_name.get("first_name") and saved_name.get("last_name") and update.effective_message:
-            await _finalize_account_and_extract_auth(
-                user.id,
-                str(saved_name["first_name"]),
-                str(saved_name["last_name"]),
-                update.effective_message,
-                update=update,
-            )
+            fn = str(saved_name["first_name"]).strip()
+            ln = str(saved_name["last_name"]).strip()
+            pending = dict(sess.get("pending_auth") or {})
+            pending["first_name"] = fn
+            pending["last_name"] = ln
+            sess["pending_auth"] = pending
+            sess["saved_name"] = {"first_name": fn, "last_name": ln}
+            persist_uber_user_session(user.id, sess)
+            base_email = str(pending.get("base_email") or sess.get("saved_email") or "")
+            await send_passkey_step(update, base_email, f"{fn} {ln}")
         return
 
     if data == "ca:change_name":
@@ -1719,14 +1918,17 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
 
         pending = dict(sess.get("pending_auth") or {})
         in_auth_sid = str(pending.get("in_auth_session_id") or "").strip()
+        existing_cookies = str(pending.get("cookie_header") or "").strip()
         otp_res = verify_email_otp(
             in_auth_session_id=in_auth_sid,
             email_otp_code=otp_digits,
             analytics_session_id=str(pending.get("analytics_session_id") or ""),
             marketing_id=str(pending.get("marketing_id") or ""),
+            cookie_header=existing_cookies,
         )
         pending["otp_code"] = otp_digits
         pending["otp_status_code"] = otp_res.get("status_code")
+        pending["cookie_header"] = _merge_cookie_headers(existing_cookies, str(otp_res.get("cookie_header") or ""))
         next_sid = _extract_auth_session_id(otp_res.get("body"))
         if next_sid:
             pending["in_auth_session_id"] = next_sid
@@ -1751,7 +1953,12 @@ async def handle_private_messages(update: Update, context: ContextTypes.DEFAULT_
         pending = dict(sess.get("pending_auth") or {})
         first_name = str(pending.get("first_name") or "").strip()
         last_name = raw_text.strip()
-        await _finalize_account_and_extract_auth(user.id, first_name, last_name, msg, update=update)
+        pending["last_name"] = last_name
+        sess["pending_auth"] = pending
+        sess["saved_name"] = {"first_name": first_name, "last_name": last_name}
+        persist_uber_user_session(user.id, sess)
+        base_email = str(pending.get("base_email") or sess.get("saved_email") or "")
+        await send_passkey_step(update, base_email, f"{first_name} {last_name}")
         return
 
     normalized = re.sub(r"[🔒✨👤💳🎧🌐🏠\s]+", " ", raw_text.replace("[Locked]", "")).strip().lower()
@@ -2484,10 +2691,12 @@ def _post_with_retries(
                 proxies=proxies,
                 timeout=timeout,
             )
+            resp_cookies = "; ".join(f"{k}={v}" for k, v in resp.cookies.get_dict().items())
             return {
                 "ok": 200 <= resp.status_code < 300,
                 "status_code": resp.status_code,
                 "body": _safe_json_or_text(resp),
+                "cookie_header": resp_cookies,
                 "error": None,
             }
         except RequestException as exc:
@@ -2499,6 +2708,7 @@ def _post_with_retries(
         "ok": False,
         "status_code": 0,
         "body": None,
+        "cookie_header": "",
         "error": last_error or "Unknown request error",
     }
 
@@ -2765,6 +2975,7 @@ def submit_email_form(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": _merge_cookie_headers(cookie_header, res.get("cookie_header", "")),
         "error": res["error"],
     }
 
@@ -2774,6 +2985,7 @@ def verify_email_otp(
     email_otp_code: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2801,6 +3013,9 @@ def verify_email_otp(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
@@ -2843,6 +3058,7 @@ def verify_email_otp(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": _merge_cookie_headers(cookie_header, res.get("cookie_header", "")),
         "error": res["error"],
     }
 
@@ -2853,6 +3069,7 @@ def submit_full_name(
     last_name: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2880,6 +3097,9 @@ def submit_full_name(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
@@ -2926,6 +3146,7 @@ def submit_full_name(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": _merge_cookie_headers(cookie_header, res.get("cookie_header", "")),
         "error": res["error"],
     }
 
@@ -2937,6 +3158,7 @@ def submit_legal_confirmation(
     is_accepted: bool = True,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -2964,6 +3186,9 @@ def submit_legal_confirmation(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
@@ -3017,6 +3242,7 @@ def submit_legal_confirmation(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": _merge_cookie_headers(cookie_header, res.get("cookie_header", "")),
         "error": res["error"],
     }
 
@@ -3026,6 +3252,7 @@ def verify_web_session(
     web_session_token: str,
     analytics_session_id: str = "",
     marketing_id: str = "",
+    cookie_header: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     url = "https://cn-geo1.uber.com/rt/silk-screen/submit-form"
@@ -3053,6 +3280,9 @@ def verify_web_session(
         "x-uber-request-uuid": str(uuid.uuid4()),
         "x-uber-usl-id": marketing_id,
     }
+
+    if cookie_header:
+        headers["cookie"] = cookie_header
 
     payload = {
         "formContainerAnswer": {
@@ -3095,6 +3325,7 @@ def verify_web_session(
     return {
         "status_code": res["status_code"],
         "body": res["body"],
+        "cookie_header": _merge_cookie_headers(cookie_header, res.get("cookie_header", "")),
         "error": res["error"],
     }
 
@@ -4119,18 +4350,28 @@ def handle_ride_state_input(
     if user_id is not None:
         sess = get_user_session(int(user_id))
         active_acc = get_selected_account(int(user_id))
-        history = list(sess.get("ride_history") or [])
-        entry = {
-            "ride_id": updated.get("ride_id") or f"ride_{uuid.uuid4().hex[:8]}",
-            "account_id": active_acc.get("account_id") if active_acc else None,
-            "email": active_acc.get("email") if active_acc else sess.get("saved_email"),
-            "pickup": updated.get("pickup_location"),
-            "drop": updated.get("drop_location"),
-            "status": updated.get("status") or ("Completed" if updated.get("completed") else "Draft / In Progress"),
-            "updated_at": datetime.datetime.utcnow().isoformat() + "Z",
-        }
-        history.append(entry)
-        sess["ride_history"] = history[-50:]
+        is_completed_ride = bool(
+            updated.get("completed") is True
+            or str(updated.get("status") or "").strip().lower() == "completed"
+        )
+        # Count in ride_history ONLY when a real ride completes on Uber
+        if is_completed_ride:
+            history = list(sess.get("ride_history") or [])
+            ride_id_val = str(updated.get("ride_id") or f"ride_{uuid.uuid4().hex[:8]}")
+            if not any(str(r.get("ride_id")) == ride_id_val for r in history):
+                history.append(
+                    {
+                        "ride_id": ride_id_val,
+                        "account_id": active_acc.get("account_id") if active_acc else None,
+                        "email": active_acc.get("email") if active_acc else sess.get("saved_email"),
+                        "pickup": updated.get("pickup_location"),
+                        "drop": updated.get("drop_location"),
+                        "status": "Completed",
+                        "completed": True,
+                        "updated_at": datetime.datetime.utcnow().isoformat() + "Z",
+                    }
+                )
+            sess["ride_history"] = history[-50:]
         sess["ride_state"] = updated
         persist_uber_user_session(int(user_id), sess)
 
@@ -4200,6 +4441,7 @@ def handle_web_app_payload(
                 email_otp_code=payload.get("email_otp_code", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "submit_name":
             return submit_full_name(
@@ -4208,6 +4450,7 @@ def handle_web_app_payload(
                 last_name=payload.get("last_name", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "submit_legal":
             return submit_legal_confirmation(
@@ -4215,6 +4458,7 @@ def handle_web_app_payload(
                 disclosure_version_uuid=payload.get("disclosure_version_uuid", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "verify_web_session":
             return verify_web_session(
@@ -4222,6 +4466,7 @@ def handle_web_app_payload(
                 web_session_token=payload.get("web_session_token", ""),
                 analytics_session_id=payload.get("analytics_session_id", ""),
                 marketing_id=payload.get("marketing_id", ""),
+                cookie_header=cookie_header,
             )
         if action == "check_2fa":
             return check_2fa_eligibility(
@@ -4267,824 +4512,58 @@ def handle_web_app_payload(
 
 
 # =====================================================================
-# 3. GBX UBER PRO MINI WEB HTML, PASSKEY HTML & BOT <-> MINI WEB SYNC API
+# 3. GBX UBER PRO MINI WEB HTML, PASSKEY HANDOFF HTML & BOT SYNC API
 # =====================================================================
 
-PASSKEY_WEB_HTML = """<!DOCTYPE html>
+def _build_handoff_verify_html(
+    task_id: str,
+    challenge_b64: str,
+    rp_id: str | None = None,
+    email: str = "",
+    name: str = "",
+) -> str:
+    task_id_json = json.dumps(task_id)
+    challenge_json = json.dumps(challenge_b64)
+    rp_id_json = json.dumps(rp_id)
+    email_json = json.dumps(email)
+    name_json = json.dumps(name)
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>🔐 GBX Uber Pro — Passkey Verification</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-    rel="stylesheet"
-  />
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 20px 14px;
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      background: #070b17;
-      color: #f5f8ff;
-    }
-    .wrap {
-      max-width: 640px;
-      margin: 0 auto;
-      background: #101830;
-      border: 1px solid rgba(148, 163, 184, 0.2);
-      border-radius: 16px;
-      padding: 18px;
-    }
-    h2 { margin: 0 0 8px 0; font-size: 19px; font-weight: 800; }
-    p { margin: 0 0 14px 0; color: #98a8cc; font-size: 13px; line-height: 1.5; }
-    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-    button {
-      padding: 10px 15px;
-      border-radius: 10px;
-      border: none;
-      font-family: inherit;
-      font-weight: 700;
-      font-size: 13px;
-      color: #fff;
-      cursor: pointer;
-    }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    #registerBtn { background: #2563eb; }
-    #loginBtn { background: #059669; }
-    h3 { margin: 12px 0 8px 0; font-size: 14px; font-weight: 700; }
-    pre {
-      margin: 0;
-      background: #182344;
-      border: 1px solid rgba(148, 163, 184, 0.18);
-      padding: 12px;
-      border-radius: 10px;
-      overflow-x: auto;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12px;
-      color: #e2e8f0;
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <h2>🔐 Passkey (WebAuthn) Verification</h2>
-    <p>Register or verify a device passkey to complete account setup and sync with GBX Uber Pro.</p>
-
-    <div class="actions">
-      <button id="registerBtn">✨ 1. Register Passkey</button>
-      <button id="loginBtn" disabled>🔑 2. Verify Passkey</button>
-    </div>
-
-    <h3>📋 Log / Payload</h3>
-    <pre id="log">Ready...</pre>
-  </div>
-
-  <script>
-    const tg = window.Telegram?.WebApp;
-    if (tg) {
-      tg.ready();
-      tg.expand();
-    }
-
-    const urlParams = new URLSearchParams(window.location.search);
-    const tgUser = tg?.initDataUnsafe?.user || {};
-    const userEmail = urlParams.get("email") || (tgUser.id ? `user_${tgUser.id}@telegram.local` : "user@telegram.local");
-    const userDisplayName = urlParams.get("name") || tgUser.first_name || "Telegram User";
-    const autoClose = urlParams.get("autoclose") !== "0";
-
-    const userKey = encodeURIComponent(userEmail.trim().toLowerCase());
-    const STORAGE_KEY = `webauthn_cred_${userKey}`;
-
-    const logEl = document.getElementById("log");
-    const registerBtn = document.getElementById("registerBtn");
-    const loginBtn = document.getElementById("loginBtn");
-
-    let storedCredentialId = null;
-
-    const log = (title, data) => {
-      logEl.textContent = `${title}\n\n` + JSON.stringify(data, null, 2);
-    };
-
-    const randomBytes = (len) => {
-      const arr = new Uint8Array(len);
-      crypto.getRandomValues(arr);
-      return arr;
-    };
-
-    const toBase64Url = (buf) =>
-      btoa(String.fromCharCode(...new Uint8Array(buf)))
-        .replace(/\\+/g, "-")
-        .replace(/\\//g, "_")
-        .replace(/=+$/, "");
-
-    const savedRawId = localStorage.getItem(STORAGE_KEY);
-    if (savedRawId) {
-      storedCredentialId = savedRawId;
-      loginBtn.disabled = false;
-    }
-
-    const sendResultToBotAndClose = (payload) => {
-      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) {
-        tg.sendData(JSON.stringify(payload));
-        if (autoClose) {
-          setTimeout(() => {
-            tg.close();
-          }, 600);
-        }
-      }
-    };
-
-    registerBtn.addEventListener("click", async () => {
-      try {
-        const challenge = randomBytes(32);
-        const userId = randomBytes(16);
-
-        const publicKey = {
-          challenge,
-          rp: { name: document.title || "GBX Uber Pro", id: window.location.hostname },
-          user: {
-            id: userId,
-            name: userEmail,
-            displayName: userDisplayName
-          },
-          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
-          authenticatorSelection: {
-            userVerification: "preferred"
-          },
-          timeout: 60000
-        };
-
-        const credential = await navigator.credentials.create({ publicKey });
-        const rawIdB64 = toBase64Url(credential.rawId);
-        storedCredentialId = rawIdB64;
-        localStorage.setItem(STORAGE_KEY, rawIdB64);
-        loginBtn.disabled = false;
-
-        const payload = {
-          action: "passkey_registered",
-          user_key: userKey,
-          email: userEmail,
-          name: userDisplayName,
-          id: credential.id,
-          type: credential.type,
-          clientDataJSON_b64url: toBase64Url(credential.response.clientDataJSON),
-          attestationObject_b64url: toBase64Url(credential.response.attestationObject)
-        };
-
-        log("✅ Passkey Registration Success", payload);
-        sendResultToBotAndClose(payload);
-      } catch (err) {
-        log("❌ Passkey Registration Failed", { error: err.message });
-      }
-    });
-
-    loginBtn.addEventListener("click", async () => {
-      try {
-        if (!storedCredentialId) return;
-
-        const challenge = randomBytes(32);
-        const rawIdBytes = Uint8Array.from(
-          atob(storedCredentialId.replace(/-/g, "+").replace(/_/g, "/")),
-          (c) => c.charCodeAt(0)
-        );
-
-        const assertion = await navigator.credentials.get({
-          publicKey: {
-            challenge,
-            rpId: window.location.hostname,
-            allowCredentials: [
-              {
-                id: rawIdBytes,
-                type: "public-key"
-              }
-            ],
-            userVerification: "preferred",
-            timeout: 60000
-          }
-        });
-
-        const payload = {
-          action: "passkey_verified",
-          user_key: userKey,
-          email: userEmail,
-          name: userDisplayName,
-          id: assertion.id,
-          type: assertion.type,
-          clientDataJSON_b64url: toBase64Url(assertion.response.clientDataJSON),
-          authenticatorData_b64url: toBase64Url(assertion.response.authenticatorData),
-          signature_b64url: toBase64Url(assertion.response.signature)
-        };
-
-        log("✅ Passkey Verification Success", payload);
-        sendResultToBotAndClose(payload);
-      } catch (err) {
-        log("❌ Passkey Verification Failed", { error: err.message });
-      }
-    });
-  </script>
-</body>
-</html>
-"""
-
-GBX_MINI_WEB_HTML = """<!DOCTYPE html>
-<html lang="en" data-theme="dark">
-<head>
-  <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>🚖 GBX Uber Pro</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800&display=swap"
-    rel="stylesheet"
-  />
+  <title>🔐 Passkey Verification</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
-    :root[data-theme="dark"] {
-      --bg: #070b17;
-      --card: #101830;
-      --card-2: #182344;
-      --text: #f5f8ff;
-      --muted: #98a8cc;
-      --border: rgba(148, 163, 184, 0.18);
-      --accent: #3b82f6;
-      --success: #10b981;
-      --danger: #ef4444;
-    }
-    :root[data-theme="light"] {
-      --bg: #eef3fb;
-      --card: #ffffff;
-      --card-2: #f1f5fc;
-      --text: #0b1324;
-      --muted: #4b5d7a;
-      --border: rgba(15, 23, 42, 0.12);
-      --accent: #2563eb;
-      --success: #15803d;
-      --danger: #dc2626;
-    }
-    * { box-sizing: border-box; }
-    html, body {
+    * {{ box-sizing: border-box; }}
+    html, body {{
       margin: 0;
       padding: 0;
       width: 100%;
-      max-width: 100%;
       height: 100dvh;
       overflow: hidden;
-      overscroll-behavior: none;
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-    }
-    .app-shell {
       display: flex;
-      flex-direction: column;
-      width: 100%;
-      height: 100dvh;
-      overflow: hidden;
-    }
-    .mono { font-family: 'JetBrains Mono', monospace; }
-    .topbar {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      padding: 10px 12px;
-      background: var(--card);
-      border-bottom: 1px solid var(--border);
-    }
-    .brand {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-weight: 800;
-      font-size: 14.5px;
-      letter-spacing: 0.2px;
-      color: var(--text);
-      white-space: nowrap;
-      line-height: 1.2;
-    }
-    .top-controls {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      flex-wrap: nowrap;
-      justify-content: flex-end;
-      min-width: 0;
-    }
-    .pill {
-      padding: 5px 8px;
-      border-radius: 999px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 10.5px;
-      font-weight: 700;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-      color: var(--text);
-      max-width: 95px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      line-height: 1.2;
-    }
-    .btn {
-      display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 4px;
-      border: none;
-      border-radius: 9px;
-      padding: 7px 9px;
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      font-size: 11.5px;
-      font-weight: 700;
-      color: #fff;
-      cursor: pointer;
-      white-space: nowrap;
-      line-height: 1.2;
-    }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-blue { background: var(--accent); }
-    .btn-green { background: var(--success); }
-    .btn-red { background: var(--danger); }
-    .btn-ghost {
-      background: var(--card-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    .container {
-      flex: 1;
-      padding: 10px 12px;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
+      background: #09090b;
+      color: #fafafa;
+    }}
+    .box {{
+      width: 90%;
+      max-width: 360px;
+      background: #121215;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 16px;
+      padding: 22px 18px;
+      text-align: center;
+    }}
+    .icon {{ font-size: 34px; margin-bottom: 10px; }}
+    h3 {{ margin: 0 0 6px 0; font-size: 16px; font-weight: 700; }}
+    p {{ margin: 0 0 14px 0; font-size: 13px; color: #a1a1aa; line-height: 1.4; }}
+    button {{
       width: 100%;
-    }
-    .title {
-      font-family: 'Syne', 'Plus Jakarta Sans', sans-serif;
-      font-size: 14px;
-      font-weight: 800;
-      line-height: 1.25;
-      margin: 0 0 8px 0;
-    }
-    .muted {
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.35;
-    }
-    .kv-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 5px 0;
-      border-bottom: 1px dashed var(--border);
-      font-size: 12px;
-      line-height: 1.3;
-    }
-    .kv-row:last-child { border-bottom: none; }
-    .kv-label { color: var(--muted); font-weight: 600; flex-shrink: 0; }
-    .kv-val { color: var(--text); font-weight: 700; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .acc-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-      margin-top: 6px;
-    }
-    .acc-meta { min-width: 0; flex: 1; }
-    .acc-name { font-weight: 700; font-size: 12.5px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .acc-sub { color: var(--muted); font-size: 11px; line-height: 1.25; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .subtabs {
-      display: flex;
-      gap: 6px;
-      padding: 3px;
+      padding: 11px 14px;
       border-radius: 12px;
-      background: var(--card);
-      border: 1px solid var(--border);
-    }
-    .subtab-btn {
-      flex: 1;
-      padding: 7px 8px;
-      border-radius: 9px;
       border: none;
-      background: transparent;
-      color: var(--muted);
-      font-weight: 700;
-      font-size: 12px;
-      line-height: 1.2;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .subtab-btn.active { background: var(--accent); color: #fff; }
-    .modal-backdrop {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(2, 6, 17, 0.72);
-      z-index: 40;
-      align-items: center;
-      justify-content: center;
-      padding: 14px;
-    }
-    .modal-backdrop.open { display: flex; }
-    .bottom-nav {
-      flex-shrink: 0;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
-      padding: 8px 10px;
-      background: var(--card);
-      border-top: 1px solid var(--border);
-    }
-    .nav-btn {
-      padding: 9px 6px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: var(--muted);
-      font-weight: 800;
-      font-size: 12px;
-      line-height: 1.2;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .nav-btn.active { background: var(--accent); color: #fff; }
-    .hidden { display: none; }
-    input {
-      width: 100%;
-      padding: 9px 10px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--card-2);
-      color: var(--text);
-      font-size: 12.5px;
-      line-height: 1.3;
-      margin-top: 4px;
-      margin-bottom: 8px;
-    }
-    .wallet-box {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: var(--card-2);
-      border: 1px solid var(--border);
-    }
-  </style>
-</head>
-<body>
-  <div class="app-shell">
-    <div class="topbar">
-      <div class="brand">🚖 GBX Uber Pro</div>
-      <div class="top-controls">
-        <span id="topAccountBadge" class="pill">No Account</span>
-        <button id="themeToggleBtn" class="btn btn-ghost" onclick="toggleTheme()">🌗</button>
-        <button id="uberProfileBtn" class="btn btn-blue" onclick="openUberProfile()" disabled>👤 Profile</button>
-      </div>
-    </div>
-
-    <div class="container">
-      <section id="tab-uber">
-        <div class="card">
-          <div class="title">🚗 Uber Ride Workspace</div>
-          <div class="kv-row"><span class="kv-label">Active Account</span><span id="uberActiveAccountText" class="kv-val mono">No Account</span></div>
-          <input id="pickupInput" type="text" placeholder="📍 Pickup location" />
-          <input id="dropInput" type="text" placeholder="🏁 Drop location" />
-          <button class="btn btn-green" onclick="saveRideDraft()">🔄 Sync Ride State</button>
-          <div id="rideActionResult" class="muted" style="margin-top: 6px;"></div>
-        </div>
-      </section>
-
-      <section id="tab-ride" class="hidden">
-        <div class="subtabs">
-          <button id="subtab-this" class="subtab-btn active" onclick="switchRideSubtab('this')">🎯 This Account</button>
-          <button id="subtab-all" class="subtab-btn" onclick="switchRideSubtab('all')">📚 All Account</button>
-        </div>
-        <div id="rideListBox" class="card"><div class="title">🛣️ Ride Status</div><div class="muted">Loading ride records...</div></div>
-      </section>
-
-      <section id="tab-account" class="hidden">
-        <div class="card"><div class="title">✈️ Telegram Profile</div><div id="tgProfileBox" class="muted">Loading Telegram profile...</div></div>
-        <div class="card"><div class="title">🗂️ Your Account</div><div id="yourAccountsBox" class="muted">Loading saved accounts...</div></div>
-      </section>
-    </div>
-
-    <div id="uberProfileModal" class="modal-backdrop" onclick="closeUberProfile(event)">
-      <div class="card" style="width: 100%; max-width: 400px;" onclick="event.stopPropagation()">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-          <div class="title" style="margin: 0;">👤 Uber Account Profile</div>
-          <button class="btn btn-red" onclick="closeUberProfile()">✖️ Close</button>
-        </div>
-        <div id="uberProfileBody" class="muted" style="margin-top: 8px;"></div>
-      </div>
-    </div>
-
-    <nav class="bottom-nav">
-      <button id="nav-uber" class="nav-btn active" onclick="switchTab('uber')">🚗 Uber</button>
-      <button id="nav-ride" class="nav-btn" onclick="switchTab('ride')">🛣️ My Ride</button>
-      <button id="nav-account" class="nav-btn" onclick="switchTab('account')">👤 Account</button>
-    </nav>
-  </div>
-
-  <script>
-    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    if (tg) { tg.ready(); tg.expand(); }
-    let APP_STATE = { telegram_user: {}, active_accounts: [], selected_account: null, ride_history: [], mini_web_theme: "dark" };
-    let currentRideSubtab = "this";
-    function applyTheme(theme) {
-      const t = theme === "light" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", t);
-      APP_STATE.mini_web_theme = t;
-    }
-    async function toggleTheme() {
-      const nextTheme = APP_STATE.mini_web_theme === "dark" ? "light" : "dark";
-      applyTheme(nextTheme);
-      await apiCall("/api/miniweb/theme", { theme: nextTheme });
-    }
-    function getInitData() { return tg && tg.initData ? tg.initData : ""; }
-    async function apiCall(path, body = {}) {
-      const payload = Object.assign({}, body, { init_data: getInitData() });
-      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      return await res.json();
-    }
-    function switchTab(tabName) {
-      ["uber", "ride", "account"].forEach((t) => {
-        document.getElementById("tab-" + t).classList.toggle("hidden", t !== tabName);
-        document.getElementById("nav-" + t).classList.toggle("active", t === tabName);
-      });
-      renderAll();
-    }
-    function switchRideSubtab(sub) {
-      currentRideSubtab = sub;
-      document.getElementById("subtab-this").classList.toggle("active", sub === "this");
-      document.getElementById("subtab-all").classList.toggle("active", sub === "all");
-      renderRides();
-    }
-    function openUberProfile() {
-      const acc = APP_STATE.selected_account;
-      if (!acc) return;
-      const fullName = ((acc.first_name || "") + " " + (acc.last_name || "")).trim() || acc.account_name || "Uber User";
-      const balance = acc.wallet_balance || "N/A";
-      document.getElementById("uberProfileBody").innerHTML = `
-        <div class="kv-row"><span class="kv-label">Name</span><span class="kv-val">${fullName}</span></div>
-        <div class="kv-row"><span class="kv-label">Email</span><span class="kv-val">${acc.email || "-"}</span></div>
-        <div class="kv-row"><span class="kv-label">Account ID</span><span class="kv-val mono">${acc.account_id || "-"}</span></div>
-        <div class="wallet-box"><div class="kv-row"><span class="kv-label">💳 Wallet</span><span class="kv-val mono">${balance}</span></div></div>
-      `;
-      document.getElementById("uberProfileModal").classList.add("open");
-    }
-    function closeUberProfile() { document.getElementById("uberProfileModal").classList.remove("open"); }
-    function renderHeader() {
-      const acc = APP_STATE.selected_account;
-      const badge = document.getElementById("topAccountBadge");
-      const profileBtn = document.getElementById("uberProfileBtn");
-      const activeText = document.getElementById("uberActiveAccountText");
-      if (acc) {
-        const label = acc.account_name || acc.email || acc.account_id;
-        badge.textContent = label; activeText.textContent = label; profileBtn.disabled = false;
-      } else {
-        badge.textContent = "No Account"; activeText.textContent = "No Account"; profileBtn.disabled = true;
-      }
-    }
-    function renderAccountTab() {
-      const u = APP_STATE.telegram_user || {};
-      document.getElementById("tgProfileBox").innerHTML = `
-        <div class="kv-row"><span class="kv-label">User ID</span><span class="kv-val mono">${u.id || "-"}</span></div>
-        <div class="kv-row"><span class="kv-label">Username</span><span class="kv-val">${u.username ? "@" + u.username : "-"}</span></div>
-        <div class="kv-row"><span class="kv-label">First Name</span><span class="kv-val">${u.first_name || "-"}</span></div>
-        <div class="kv-row"><span class="kv-label">Last Name</span><span class="kv-val">${u.last_name || "-"}</span></div>
-        <div class="kv-row"><span class="kv-label">Language</span><span class="kv-val">${u.language_code || "-"}</span></div>
-      `;
-      const list = APP_STATE.active_accounts || [];
-      const box = document.getElementById("yourAccountsBox");
-      if (!list.length) { box.innerHTML = "<div class='muted'>No Account</div>"; return; }
-      const selId = APP_STATE.selected_account ? APP_STATE.selected_account.account_id : null;
-      box.innerHTML = list.slice(0, 2).map((acc) => {
-        const isCurrent = acc.account_id === selId;
-        const name = acc.account_name || acc.email || acc.account_id;
-        return `<div class="acc-item"><div class="acc-meta"><div class="acc-name">${name}</div><div class="acc-sub">${acc.email || ""}</div></div><button class="btn ${isCurrent ? "btn-green" : "btn-blue"}" onclick="selectAccount('${acc.account_id}')">${isCurrent ? "✅ Active" : "🔁 Switch"}</button></div>`;
-      }).join("");
-    }
-    function renderRides() {
-      const box = document.getElementById("rideListBox");
-      const allRides = APP_STATE.ride_history || [];
-      const selAcc = APP_STATE.selected_account;
-      if (currentRideSubtab === "this") {
-        if (!selAcc) { box.innerHTML = "<div class='title'>🎯 This Account</div><div class='muted'>No Account connected.</div>"; return; }
-        const filtered = allRides.filter((r) => r.account_id === selAcc.account_id).slice(0, 3);
-        box.innerHTML = `<div class="title">🎯 This Account (${selAcc.email || selAcc.account_id})</div>` + (filtered.length ? filtered.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No ride activity for this connected account yet.</div>");
-      } else {
-        const items = allRides.slice(0, 3);
-        box.innerHTML = `<div class="title">📚 All Account Rides</div>` + (items.length ? items.map((r) => `<div class="acc-item"><div class="acc-meta"><div class="acc-name mono">Ride: ${r.ride_id || "-"}</div><div class="acc-sub">👤 ${r.account_id || "-"} | ✉️ ${r.email || "-"}</div><div class="acc-sub">📍 ${r.pickup || "-"} → 🏁 ${r.drop || "-"}</div><div class="acc-sub">📌 Status: ${r.status || "Pending"}</div></div></div>`).join("") : "<div class='muted'>No rides recorded across accounts yet.</div>");
-      }
-    }
-    function renderAll() { applyTheme(APP_STATE.mini_web_theme); renderHeader(); renderAccountTab(); renderRides(); }
-    async function selectAccount(accountId) {
-      const data = await apiCall("/api/miniweb/switch-account", { account_id: accountId });
-      if (data && data.ok && data.state) { APP_STATE = data.state; renderAll(); }
-    }
-    async function saveRideDraft() {
-      const pickup = document.getElementById("pickupInput").value.trim();
-      const drop = document.getElementById("dropInput").value.trim();
-      const data = await apiCall("/api/miniweb/ride-sync", { pickup, drop });
-      const out = document.getElementById("rideActionResult");
-      if (data && data.ok) { if (data.state) APP_STATE = data.state; renderAll(); out.textContent = "✅ Synced with Bot & Firebase (uber/)."; }
-      else { out.textContent = (data && data.error) || "⚠️ Unable to sync ride state."; }
-    }
-    async function loadBootstrap() {
-      const params = new URLSearchParams(window.location.search);
-      const qAcc = params.get("account_id") || "";
-      const qTab = params.get("tab") || "uber";
-      const data = await apiCall("/api/miniweb/bootstrap", { account_id: qAcc });
-      if (data && data.ok && data.state) { APP_STATE = data.state; }
-      else if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) { APP_STATE.telegram_user = tg.initDataUnsafe.user; }
-      renderAll();
-      if (["uber", "ride", "account"].includes(qTab)) { switchTab(qTab); }
-    }
-    loadBootstrap();
-  </script>
-</body>
-</html>
-"""
-
-
-def _verify_telegram_webapp_init_data(init_data: str, bot_token: str) -> dict | None:
-    if not init_data or not bot_token:
-        return None
-    try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
-        received_hash = pairs.pop("hash", None)
-        if not received_hash:
-            return None
-        data_check_string = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs.keys()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-        computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(computed_hash, received_hash):
-            return None
-        user_raw = pairs.get("user")
-        return json.loads(user_raw) if user_raw else {}
-    except Exception:
-        return None
-
-
-def build_mini_web_snapshot(user_id: int, tg_user_override: dict | None = None) -> dict:
-    sess = get_user_session(int(user_id))
-    selected = get_selected_account(int(user_id))
-    tg_info = tg_user_override or {
-        "id": int(user_id),
-        "first_name": (sess.get("saved_name") or {}).get("first_name", ""),
-        "last_name": (sess.get("saved_name") or {}).get("last_name", ""),
-    }
-    return {
-        "telegram_user": tg_info,
-        "active_accounts": list(sess.get("active_accounts") or []),
-        "selected_account": selected,
-        "ride_history": list(sess.get("ride_history") or []),
-        "mini_web_theme": sess.get("mini_web_theme") or "dark",
-    }
-
-
-def start_mini_web_server(bot_token: str, host: str = "0.0.0.0", port: int = 8080):
-    class MiniWebHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            return
-
-        def _send_json(self, payload: dict, status_code: int = 200):
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _send_html(self, html_str: str, status_code: int = 200):
-            raw = html_str.encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def _resolve_user(self, body: dict) -> tuple[int | None, dict | None]:
-            init_data = str(body.get("init_data") or "")
-            verified_user = _verify_telegram_webapp_init_data(init_data, bot_token)
-            if isinstance(verified_user, dict) and verified_user.get("id"):
-                return int(verified_user["id"]), verified_user
-            fallback_uid = body.get("user_id")
-            if str(fallback_uid or "").isdigit():
-                return int(fallback_uid), None
-            return None, None
-
-        def do_GET(self):
-            clean_path = self.path.split("?", 1)[0]
-            if clean_path in {"/", "/gbx-uber-pro", "/get-ride", "/u-wallet", "/create-account"}:
-                if os.path.exists("index.html"):
-                    try:
-                        with open("index.html", "r", encoding="utf-8") as f:
-                            self._send_html(f.read())
-                            return
-                    except Exception:
-                        pass
-                self._send_html(GBX_MINI_WEB_HTML)
-                return
-            if clean_path in {"/passkey", "/passkey.html"}:
-                if os.path.exists("passkey.html"):
-                    try:
-                        with open("passkey.html", "r", encoding="utf-8") as f:
-                            self._send_html(f.read())
-                            return
-                    except Exception:
-                        pass
-                self._send_html(PASSKEY_WEB_HTML)
-                return
-            self._send_json({"ok": False, "error": "Not found"}, 404)
-
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            except ValueError:
-                self._send_json({"ok": False, "error": "Invalid JSON"}, 400)
-                return
-
-            uid, tg_user = self._resolve_user(body)
-            if uid is None:
-                self._send_json({"ok": False, "error": "Unauthorized or missing user context"}, 401)
-                return
-
-            sess = get_user_session(uid)
-            clean_path = self.path.split("?", 1)[0]
-
-            if clean_path == "/api/miniweb/bootstrap":
-                req_acc = str(body.get("account_id") or "").strip()
-                if req_acc:
-                    switch_active_account(uid, req_acc)
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            if clean_path == "/api/miniweb/switch-account":
-                target_acc = str(body.get("account_id") or "").strip()
-                switch_active_account(uid, target_acc)
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            if clean_path == "/api/miniweb/theme":
-                theme = "light" if str(body.get("theme")).lower() == "light" else "dark"
-                sess["mini_web_theme"] = theme
-                persist_uber_user_session(uid, sess)
-                self._send_json({"ok": True, "theme": theme})
-                return
-
-            if clean_path == "/api/miniweb/ride-sync":
-                r_state = dict(sess.get("ride_state") or {})
-                if body.get("pickup"):
-                    r_state["pickup_location"] = str(body["pickup"]).strip()
-                if body.get("drop"):
-                    r_state["drop_location"] = str(body["drop"]).strip()
-                handle_ride_state_input(
-                    state=r_state,
-                    step="pickup",
-                    value=str(r_state.get("pickup_location") or ""),
-                    user_id=uid,
-                )
-                self._send_json({"ok": True, "state": build_mini_web_snapshot(uid, tg_user)})
-                return
-
-            self._send_json({"ok": False, "error": "Unknown endpoint"}, 404)
-
-    server = ThreadingHTTPServer((host, port), MiniWebHandler)
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
-    return server
-
-
-if __name__ == "__main__":
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if bot_token:
-        web_port = int(os.getenv("PORT", os.getenv("MINI_WEB_PORT", "8080")) or "8080")
-        start_mini_web_server(bot_token=bot_token, host="0.0.0.0", port=web_port)
-        tg_app = create_telegram_bot_application(bot_token)
-        tg_app.run_polling(allowed_updates=Update.ALL_TYPES)
-    else:
-        pw = UberPlaywrightSession(headless=False, spoof_device=True)
-        try:
-            pw.start()
-            res = fetch_wallet_balance_via_new_page(pw, account_id=None, fresh_context=True)
-            print(res.get("account_id"), res.get("title"), res.get("balance"), res.get("error"))
-        finally:
-            pw.close()
+      background: #
